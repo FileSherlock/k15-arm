@@ -1,0 +1,447 @@
+// os.s: bare-metal AArch64 HTTPS OS for Raspberry Pi 4 (port of ../k15/src/os.asm).
+// One compilation unit: shared equates, subsystem includes in image order, then read-only
+// constants behind `codend` (moved to a 2 MiB boundary at boot; .text holds instructions only).
+//
+// Fixed global registers:
+//   x28 = this processor's BSS base (2 MiB aligned; scalars at 0x00..0xff, scratch < 0x1000)
+//   x27 = read-only data base (`robase`, moved above code at boot)
+//   x26 = shared state across processors (TXLOCK..TXCNT, 64 bytes)
+//   x25 = FR, this processor's current Ethernet frame buffer
+//   x24 = current connection slot (PSLOT=24 on port 80, TSLOT=128 on port 443)
+//
+// Conventions (every routine's header says what it takes, gives and clobbers; where it
+// says nothing else, this holds):
+//   x0-x17, x29, v0-v15, the flags: scratch: a call may change them.
+//   x19-x23: kept by every routine (one that uses them saves and restores them).
+//   x30: a routine that calls saves it (the stack, or a register its callees keep).
+//   v16-v31: the AES S-box (`sboxinit`), loaded at boot and never changed: nobody's scratch.
+//   sp: 16-aligned at calls; SCTLR_EL2.SA = 0 (`shablk` walks it in steps of 4).
+//   Results in flags are said as ARM conditions (eq/ne, cs/cc), not as x86's CF and ZF.
+//   Where a routine has the interface of its x86 original, the registers are:
+//     rdi -> x0, rsi -> x1, rcx -> x2, rdx -> x3, rax -> x4, rbx -> x19 (where it is the
+//     frame's base, 0, there: x25), rbp -> x20 (where it is a connection's slot: x24).
+//   Addresses: `add x, x27, #LABEL - robase` (read-only data), `add x, x28, #EQU` (BSS).
+//
+// The first version: one processor, an IPv4 address the image is built with (OURIP),
+// no DHCP, no IPv6. What is per processor is kept relative to x28 all the same.
+
+.include "plat.inc"
+
+// GEN (make): what k15's tools/gen.py and tools/pack.py found, from build/ (tools/inc.py).
+// Assembled by hand, without them: the numbers below, no certificate, no site.
+.ifdef GEN
+  .include "conf.inc"           // CHAIN_LEN
+  .include "site.inc"           // SITE_LEN, PT_MASK, AT_OFF, A_404, A_405, A_400, P80_OFF, P80_LEN, ETAG_AT, ETAG_LEN
+.endif
+.ifndef CHAIN_LEN
+  .equ CHAIN_LEN, 229
+.endif
+.ifndef SITE_LEN
+  .equ SITE_LEN,  0
+  .equ PT_MASK,   0
+  .equ AT_OFF,    0
+  .equ A_404,     2
+  .equ A_405,     3
+  .equ A_400,     4
+  .equ P80_OFF,   0
+  .equ P80_LEN,   0
+  .equ ETAG_AT,   33
+  .equ ETAG_LEN,  18
+.endif
+
+// --- Frame offsets (relative to x25 = FR) ---
+.equ P_ADV,   0                 // how far client's ack moved
+.equ P_IP,    26                // client IPv4 address
+.equ P_PORTS, 34                // client port | our port (wire order)
+.equ P_SEQ,   38                // client sequence number (host order in `tcp`)
+.equ P_ACK,   42                // client ack (host order in `tcp`)
+.equ P_FL,    47                // TCP flags
+.equ P_WIN,   48                // client window (wire halfword)
+.equ P_MORE,  52                // 1: data to acknowledge now
+.equ P_EV,    53                // response events (`tcp.tx`):
+.equ E_ACK,   1
+.equ E_RTO,   2
+.equ E_DUP,   4
+.equ E_SENT,  8
+.equ E_NEW,   16
+
+// --- Shared cross-processor offsets (relative to x26) ---
+.equ MAXCPU,  4
+.equ TXLOCK,  0x00              // dword: held from `txbuf` to `txgo`
+.equ NCPUM,   0x04              // dword: active processors - 1
+.equ MYIP,    0x08              // dword: DHCP IPv4 address (0: none yet)
+.equ DHT,     0x0c              // dword: next DHCP tick (1/2048 s)
+.equ DHB,     0x10              // byte:  DHCP unacked tries
+.equ DHA,     0x14              // dword: requested IPv4 address
+.equ DHX,     0x18              // qword: DHCP transaction id (from `rand`)
+.equ TXCNT,   0x20              // qword: total frames queued
+.equ RNGL,    0x28              // dword: held while a processor is at the RNG200's FIFO (`rand`)
+
+// --- Per-processor BSS offsets (relative to x28) ---
+// Scalars at 0x00..0xff: single-instruction ldrb/ldrh/ldr/ldp/stp off x28.
+.equ RXLEN,    0x00             // dword: length of frame in FR
+.equ HSNEXT,   0x04             // dword: handshake buffers scanned (`hsnew`)
+.equ NOW,      0x08             // byte:  time in 64 s units (C_AGE)
+.equ TXK,      0x09             // byte:  1 = queued frames need kick
+.equ TTRY,     0x0a             // byte:  which time the SYN in hand is answered again (0: a client's own packet)
+.equ TQTRY,    0x0b             // byte:  consecutive RTO resends
+.equ CPUN,     0x0c             // dword: processor index (0..3)
+.equ TT,       0x10             // 16B:   TLS connection table (qword addr, qword buckets)
+.equ PT,       0x20             // 16B:   port 80 table (qword addr, qword buckets)
+.equ TPOS,     0x30             // qword: transcript hash cursor (`thash`)
+.equ CLAIMQ,   0x38             // qword: first 8 bytes of slot `find` chose
+.equ RLAST,    0x40             // qword: last `rand` output (stuck-RNG check)
+.equ OOBASE,   0x48             // qword: early-segment places (`oohold`)
+.equ TMF,      0x50             // qword: recent SYNs frames (`tnote`)
+.equ TMT,      0x58             // qword: recent SYNs times (`tnote`)
+.equ HSP,      0x60             // qword: handshake buffers (`hsnew`): the table space's start (`tables`)
+.equ MYRING,   0x68             // qword: this processor's frame ring
+.equ TXBLOB,   0x70             // qword: current response pointer (`geom`)
+.equ SEGP,     0x78             // qword: current segment data start
+.equ TQB,      0x80             // qword: RTO waiting queue (`tarm`)
+.equ CNTDIV,   0x88             // qword: CNTFRQ_EL0 >> 11 (ticks per 1/2048 s)
+.equ SUITE,    0x90             // dword: 0 if ClientHello offers 13 01, else -1
+.equ HSMASK,   0x94             // dword: n - 1 handshake/ring mask
+.equ POOLN,    0x98             // dword: remaining ECDSA nonces in pool
+.equ POOLFILL, 0x9c             // dword: nonce fill progress (128 * count)
+.equ BORN,     0xa0             // dword: boot tick
+.equ THAND,    0xa4             // dword: recent-SYN sweep cursor (`tidle`)
+.equ TMMASK,   0xa8             // dword: recent-SYN / timer queue mask (THAND | TMMASK | TNOW: timer.s)
+.equ TNOW,     0xac             // dword: current time in 1/2048 s ticks (`clock`)
+.equ TLAST,    0xb0             // dword: last SYN resend tick
+.equ RSTEP,    0xb4             // dword: byte stride between per-CPU rings
+.equ TXM,      0xb8             // dword: segment payload size (`geom`)
+.equ TXP,      0xbc             // dword: response bytes per record
+.equ TXL,      0xc0             // dword: response total length
+.equ TXN,      0xc4             // dword: record count in response
+.equ TXEND,    0xc8             // dword: seq number past response end
+.equ TXLIM,    0xcc             // dword: seq number allowed by client window
+.equ TQH,      0xd0             // dword: RTO queue head
+.equ TQT,      0xd4             // dword: RTO queue tail
+.equ RBASE,    0xd8             // qword: first processor's frame ring (`drain`)
+
+// SHA-256 state within reach of `ldp w` (< 256) and `ldp q` (< 1024) off x28.
+.equ SH,       0x00e0           // 32B:  SHA-256 working state (words in swapped pairs: `shablk`)
+.equ TSH,      0x0100           // 32B:  transcript SHA-256 state
+.equ HT,       0x0120           // 32B:  SHA-256 initial state (computed at boot)
+.equ PADB,     0x0148           // 128B: a message's end with its padding (8 past a multiple of 64)
+// Small buffers up to 0x0fff: `add x, x28, #OFF` is one instruction (< 4096).
+.equ HB,       0x01d0           // 128B: HMAC key pad | message
+.equ INFO,     HB + 64          // HKDF info in place for HMAC
+.equ HKS,      0x0250           // 176B: `prf` AES round keys (they end where bit 8 turns 1: `aesr`)
+.equ SLOTS,    0x0300           // 256B: 8 x 32B TLS key schedule slots
+.equ KH,       0x0400           // 64B:  handshake traffic key | iv
+.equ KA,       0x0440           // 112B: application traffic keys (server + client)
+.equ CVB,      0x04b0           // 144B: CertificateVerify signing buffer
+.equ HKO,      0x0540           // 16B:  `prf` output
+.equ GX,       0x0550           // 16B:  GHASH: the block being multiplied (16 past a multiple of 32: `gh1`)
+.equ RK,       0x0650           // 176B: 11 AES-128 round keys (they end where bit 8 turns 1: `aesr`)
+.equ REGS,     0x0800           // 512B: curve VM 16 x 32B registers (V_...: tools/ecgen.py)
+.equ R_X,      REGS + 6 * 32    // 32B:  the shared secret after `xdh`; r after `sign`
+.equ R_Y,      REGS + 7 * 32    // 32B:  s after `sign`
+.equ F_SC,     0                // a field (`ecinit`): 32B its scalar (`comb`),
+.equ F_M,      32               //       32B M (behind the scalar: `inv`),
+.equ F_INV,    64               //       8B  -1/M mod 2^64 (0: 2^255 - 19)
+.equ FSIZE,    96
+.equ FP256,    0x0a00           // 96B:  field P-256 p (behind REGS: `stock`)
+.equ FN256,    FP256 + FSIZE    // 96B:  field P-256 n
+.equ F25519,   FN256 + FSIZE    // 96B:  field 2^255 - 19
+.equ KD,       FP256 + F_SC     // 32B:  ECDSA nonce less KOFFV (`stock`)
+.equ KOFFV,    FN256 + F_SC     // 32B:  ECDSA comb offset
+.equ E,        F25519 + F_SC    // 32B:  X25519 ephemeral secret
+.equ KT,       0x0c00           // 256B: SHA-256 K[0..63] (computed at boot; 256-aligned)
+.equ SBOX,     0x0d00           // 256B: the AES S-box (computed at boot, then in v16-v31)
+.equ NST,      0x0e00           // 128B: NIC driver state
+.equ MAC,      NST + 8          // 6B:   our MAC address
+// virtio.s (PLAT=virt): the rest of NST, and what a queue's megabyte holds.
+.equ VREG,     NST              // qword: the device's registers (its virtio-mmio slot)
+.equ VRX,      NST + 0x10       // qword: the receive queue's megabyte
+.equ VRXK,     NST + 0x18       // dword: -N, N its size (a power of two up to 256)
+.equ VTX,      NST + 0x30       // qword: the transmit queue's megabyte
+.equ VTXK,     NST + 0x38       // dword: -N
+.equ VTXB,     NST + 0x40       // qword: its first frame (VTX + Q_BUF)
+.equ Q_USED,   0x00000          // used ring: flags, idx, N x (id, length): the device's
+.equ Q_AVAIL,  0x00c00          // avail ring: flags, idx, N x id: ours
+.equ Q_DESC,   0x01000          // N descriptors of 16 bytes (= Q_BUF >> 7: `txgo`)
+.equ Q_BUF,    0x80000          // N x 2 KiB: frame i at Q_BUF + 2048 i, and in front of
+.equ Q_HDR,    12               //   it the 12 bytes of the device's header
+.equ DBG,      0x0e80           // 32B:  optional debug counters
+.equ ZERO,     0x0ee0           // 32B:  zeros, never written: round keys for one last round (`seal`)
+.if (RK + 176) & 0x1ff != 0x100 || (HKS + 176) & 0x1ff != 0x100 || (ZERO + 32) & 0x1ff != 0x100 || GX & 0x1f != 0x10
+  .error "RK, HKS and ZERO end at an odd multiple of 256, GX is 16 past a multiple of 32 (aesgcm.s)"
+.endif
+.equ SHARED,   0x0f00           // 64B:  what the processors share (x26), in the first one's BSS
+
+// Page-aligned buffers: `add x, x28, #(OFF >> 12), lsl #12` is one instruction.
+.equ FR_OFF,   0x04000          // 2 KiB: this processor's FR buffer (x25)
+.equ STACK_OFF,0x10000          // stack top (grows down toward 0x05000)
+.equ TR,       0x10000          // 64 KiB: handshake transcript
+.equ VB,       0x20000          // 64 KiB: client record tag buffer
+.equ SB,       0x30000          // 64 KiB: seal scratch
+.equ OB,       0x40000          // 256 KiB: outgoing flight / response scratch
+.equ OBMAX,    0x40000
+.equ TABE,     0x80000          // 128 KiB: edwards25519 base table (64 x 16 entries of 128B)
+.equ TABP,     0xa0000          // 128 KiB: P-256 comb table (behind TABE: `comb`)
+.equ NPOOL,    64
+.equ POOL,     0xc0000          // 8 KiB + 128B: ECDSA nonces, 128B each (`stock`; behind TABP, 16 KiB-aligned)
+.equ CPUBSS,   0x200000         // 2 MiB per processor
+
+// --- Protocol & table equates (matching ../k15/src/os.asm) ---
+.ifndef KEYLIFE
+  .equ KEYLIFE, 24
+.endif
+.ifndef WIN
+  .equ WIN,     10
+.endif
+.ifndef TSHARE
+  .equ TSHARE,  3
+.endif
+.ifndef IDLE
+  .equ IDLE,    64
+.endif
+.ifndef DHMAX
+  .equ DHMAX,   (1 << 20)
+.endif
+.equ BUCKET,    16
+.equ HINT,      0x3fc0
+.equ CHMAX,     (1 << 12) - 16
+
+// Early segment (`oohold`)
+.equ OO_TAG,    0
+.equ OO_SEQ,    4
+.equ OO_LEN,    8
+.equ OO_FIN,    12
+.equ OO_DATA,   16
+
+// Timer queue entry (`tarm`)
+.equ T_RTO,     0
+.equ T_TIME,    38
+.equ T_ACK,     42
+.equ T_TRY,     46
+
+// Handshake buffer (`hsnew`): 1 << HS_SHIFT bytes, the power of two from 4 KiB up that
+// holds the chain and 512 bytes more behind HS_FL
+.set HS_SHIFT,  12
+.rept 4
+  .if (CHAIN_LEN + 512) > ((1 << HS_SHIFT) - 16)
+    .set HS_SHIFT, HS_SHIFT + 1
+  .endif
+.endr
+.if (CHAIN_LEN + 512) > ((1 << HS_SHIFT) - 16)
+  .error "the certificate chain is too long for a handshake buffer"
+.endif
+.if (CHAIN_LEN + 5120) > 0x10000 // (the transcript: the chain, and up to 4,883 bytes of the rest)
+  .error "the certificate chain is too long for the transcript's 64 KiB"
+.endif
+.equ HS_OWNER,  0
+.equ HS_FLEN,   8
+.equ HS_CH,     16
+.equ HS_FL,     16
+
+// Key schedule slot offsets (from SLOTS + 128)
+.equ S_Z,      -128
+.equ S_EH,     -96
+.equ S_ES,     -64
+.equ S_D,      -32
+.equ S_HS,      0
+.equ S_TS,      32
+.equ S_TH,      64
+.equ S_D1,      96
+
+// Connection slot (relative to x24): PSLOT=24 (port 80), TSLOT=128 (TLS)
+.equ C_IP,      0
+.equ C_PORT,    4
+.equ C_FLG,     6
+.equ F_CLOSED,  1
+.equ F_DEFER,   2
+.equ F_DEFER_BIT, 1
+.equ F_SYN,     16
+.equ F_DUP,     0x20
+.equ F_DUP3,    0x60
+.equ C_AGE,     7
+.equ C_NXT,     8
+.equ C_SND,     12
+.equ C_ACK,     16
+.equ PSLOT,     24
+.equ C_ST,      20
+.equ C_SR,      24
+.equ C_RS,      28
+.equ C_AS,      32
+.equ C_HS,      34
+.equ C_LEN,     36
+.equ C_FL2,     38
+.equ F_FIN,     2
+.equ F_ARMED,   4
+.equ F_HRR,     8
+.equ F_CA,      8
+.equ C_CW,      39
+.equ C_KIV,     40
+.equ C_T0,      100
+.equ C_RTO,     104
+.equ TSLOT,     128
+
+// --- Read-only data (behind `codend` in the image: link.ld; moved to a 2 MiB boundary at
+// boot). Said before the code, so that `label - robase` is a number where the code is assembled. ---
+.section .rodata, "a"
+.balign 8
+.globl robase
+robase:
+SR:     .byte 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11      // AES ShiftRows, for `tbl` (`aesr`)
+
+L_DER:  .byte 32, 7;  .ascii "derived"
+L_SHTS: .byte 32, 12; .ascii "s hs traffic"
+L_SATS: .byte 32, 12; .ascii "s ap traffic"
+L_CATS: .byte 32, 12; .ascii "c ap traffic"
+L_FIN:  .byte 32, 8;  .ascii "finished"
+L_KEY:  .byte 16, 3;  .ascii "key"
+L_IV:   .byte 12, 2;  .ascii "iv"
+TLS13:  .ascii "tls13 "
+
+CVCTX:  .asciz "TLS 1.3, server CertificateVerify"
+L_HRR:  .ascii "HelloRetryRequest"
+
+// What `seek` looks for in a request (request.s): a byte that says how many, then so many
+// bytes, each with its bit 5 set ("*": a line's end, as `seek` sees it).
+H_AE:   .byte 17; .ascii "*accept-encoding:"
+H_INM:  .byte 15; .ascii "*if-none-match:"
+T_BR:   .byte 2;  .ascii "br"
+T_GZ:   .byte 4;  .ascii "gzip"
+H_HOST: .byte 6;  .ascii "*host:"
+
+.ifndef OURIP
+DHHDR:  .byte 8, 0, 0x45, 0, 328 >> 8, 328 & 255, 0, 0, 0, 0
+        .byte 64, 17, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255
+        .byte 0, 68, 0, 67, 308 >> 8, 308 & 255, 0, 0
+        .byte 1, 1, 6, 0
+.equ DHHLEN, . - DHHDR
+.endif
+
+.ifdef OURIP6
+.balign 8
+IP6:    .quad IP6A, IP6B
+.endif
+
+SYNOPT: .byte 2, 4, 1460 >> 8, 1460 & 255, 1, 3, 3, 0
+.balign 2
+MSSTAB: .hword 216, 536, 1220, 1440
+SHTAIL: .byte 0x13, 0x01, 0x00, 0x00, 0x2e, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04
+        .byte 0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20
+
+.if VIRT == 0
+// What `nicinit` (genet.s) writes to the card's registers, in U-Boot's order: offset, value.
+.macro gw off, val
+        .hword \off
+        .long \val
+.endm
+GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
+        gw 0x0008, 2                    // SYS_RBUF_FLUSH_CTRL: flush,
+        gw 0x0008, 0                    // and no more
+        gw 0x0808, 0                    // UMAC_CMD: the MAC off,
+        gw 0x0808, 0xa000               // reset with its clock looped back (SW_RESET | LCL_LOOP_EN),
+        gw 0x0808, 0                    // and out of it
+        gw 0x0814, 1536                 // UMAC_MAX_FRAME_LEN
+        gw 0x0300, 2                    // RBUF_CTRL: RBUF_ALIGN_2B
+        gw 0x03b4, 1                    // RBUF_TBUF_SIZE_CTRL
+        gw 0x5044, 0                    // TDMA, RDMA DMA_CTRL: both off
+        gw 0x3044, 0
+        gw 0x0b34, 1                    // UMAC_TX_FLUSH: flush,
+        gw 0x0b34, 0                    // and no more
+        gw 0x304c, 8                    // RDMA: DMA_SCB_BURST_SIZE
+        gw 0x3014, 0                    // DMA_START_ADDR
+        gw 0x302c, 0                    // RDMA_READ_PTR
+        gw 0x3000, 0                    // RDMA_WRITE_PTR
+        gw 0x301c, 767                  // DMA_END_ADDR: 256 descriptors of 3 words
+        gw 0x3010, 0x01000800           // DMA_RING_BUF_SIZE: 256 buffers of 2048 bytes
+        gw 0x3028, 0x00050010           // RDMA_XON_XOFF_THRESH
+        gw 0x3040, 0x10000              // DMA_RING_CFG: ring 16
+        gw 0x504c, 8                    // TDMA: DMA_SCB_BURST_SIZE
+        gw 0x5014, 0                    // DMA_START_ADDR
+        gw 0x5000, 0                    // TDMA_READ_PTR
+        gw 0x502c, 0                    // TDMA_WRITE_PTR
+        gw 0x501c, 767                  // DMA_END_ADDR
+        gw 0x5024, 1                    // DMA_MBUF_DONE_THRESH
+        gw 0x5028, 0                    // TDMA_FLOW_PERIOD
+        gw 0x5010, 0x01000800           // DMA_RING_BUF_SIZE
+        gw 0x5040, 0x10000              // DMA_RING_CFG: ring 16
+        .hword 0
+        gw 0x5044, 0x20001              // (once the descriptors are filled in) DMA_CTRL:
+        gw 0x3044, 0x20001              // ring 16's buffers, DMA_EN
+        .hword 0
+.endif
+
+// The curves' part (tools/ecgen.py makes both; regs.inc holds the private key): what
+// `ecinit` reads (NLOW, EDC, REGC) and the programs `vm` runs (X_...).
+.include "regs.inc"
+.include "ec.inc"
+
+// EncryptedExtensions and Certificate as they are sent (build/gen.inc: EECERT, EECERT_LEN =
+// CHAIN_LEN), and the site, which ends the image (build/site.bin: tools/pack.py's layout):
+.ifdef GEN
+  .include "gen.inc"
+  .balign 8
+  SITE: .incbin "site.bin"
+.else
+  EECERT: .space 16
+  .balign 8
+  SITE:
+.endif
+
+// The site lies behind all other constants (the certificate among them, which can be long),
+// and can be megabytes itself: not even its start is one `add` from x27.
+// site r, off: r = SITE + off, for an offset known here (site.inc), by way of x17 if the
+// offset is 8 MiB or more. Two instructions: the assembler knows SITE - robase only at its
+// end, when it can no longer choose how many (up to 8 MiB of constants before the site).
+.macro site r, off=0
+  .if (\off) < (1 << 23)
+        add \r, x27, #((SITE - robase + (\off)) >> 12), lsl #12
+        add \r, \r, #((SITE - robase + (\off)) & 0xfff)
+  .else
+        add \r, x27, #((SITE - robase) >> 12), lsl #12
+        add \r, \r, #((SITE - robase) & 0xfff)
+        li w17, (\off)
+        add \r, \r, x17
+  .endif
+.endm
+// addc rd, rn, c: rd = rn + c, for a number known here (below 2^31 either way), by way of
+// x17 if it is 4096 or more.
+.macro addc rd, rn, c
+  .if (\c) >= 0 && (\c) < 4096
+        add \rd, \rn, #(\c)
+  .elseif (\c) < 0 && (\c) > -4096
+        sub \rd, \rn, #-(\c)
+  .elseif (\c) >= 0
+        li w17, (\c)
+        add \rd, \rn, x17
+  .else
+        li w17, -(\c)
+        sub \rd, \rn, x17
+  .endif
+.endm
+
+// --- Subsystems (.text: instructions only) ---
+.ifdef DEBUG
+.include "debug.s"              // (make DEBUG=1: `dbg`, `dbgx`; nothing of it in other builds)
+.endif
+.section .text.start, "ax"
+.include "start.s"
+
+.section .text, "ax"
+.include "setup.s"
+.include "poll.s"
+.if VIRT
+.include "virtio.s"
+.else
+.include "genet.s"
+.endif
+.include "tcp.s"
+.include "ip6.s"
+.include "send.s"
+.include "request.s"
+.include "timer.s"
+.include "conn.s"
+.include "seg.s"
+.include "dhcp.s"
+.include "tls.s"
+.include "sha.s"
+.include "curves.s"
+.include "aesgcm.s"

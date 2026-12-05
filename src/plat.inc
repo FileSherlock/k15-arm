@@ -1,0 +1,32 @@
+// plat.inc: hardware addresses for BCM2711 (Pi 4, VIRT=0) vs QEMU virt (VIRT=1), and macros.
+
+.if VIRT
+  .equ UART,    0x09000000          // PL011
+  .equ VIRTIO,  0x0a000000          // virtio-mmio slots (0x200 each)
+.else
+  .equ MBOX,    0xfe00b880          // VideoCore mailbox 0
+  .equ PM_BASE, 0xfe100000          // watchdog / power management (PM_RSTC=0x1c, PM_WDOG=0x24)
+  .equ RNG200,  0xfe104000          // iproc-rng200 hardware RNG
+  .equ UART,    0xfe201000          // PL011 (UART0)
+  .equ GENET,   0xfd580000          // BCM2711 GENET v5 Gigabit Ethernet MAC
+  .equ SPIN,    0xd8                // firmware stub: core n spins on [SPIN + 8*n]
+  .equ PM_RSTC, 0x1c                // (off PM_BASE) reset control
+  .equ PM_WDOG, 0x24                // (off PM_BASE) watchdog: ticks of 1/65536 s
+  .equ PM_PASS, 0x5a000000          // what a write to either must carry
+.endif
+// RAM that is ours: from BASE (the 2 MiB boundary below the image: 0 on the Pi, 0x40000000
+// on virt) to BASE + RAMSZ. The first version: fixed (a Pi 4 whose gpu_mem is no more than
+// 128 MiB; QEMU with -m 1024). It ends within BASE's gigabyte (start.s: one level 2 table).
+.equ RAMSZ,     0x38000000
+
+// Load a 32-bit constant without literal pools (.text holds instructions only).
+.macro li r, v
+  .if ((\v) & 0xffff) == 0
+    movz \r, #((\v) >> 16) & 0xffff, lsl #16
+  .elseif ((\v) >> 16) == 0
+    movz \r, #(\v)
+  .else
+    movz \r, #(\v) & 0xffff
+    movk \r, #((\v) >> 16) & 0xffff, lsl #16
+  .endif
+.endm

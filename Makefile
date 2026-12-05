@@ -1,0 +1,137 @@
+# k15-arm: PLAT=rpi4 (default) or virt. V=1 shows per-routine byte sizes.
+PLAT ?= rpi4
+B    ?= build
+T    := toolchain/usr
+export LD_LIBRARY_PATH := $(CURDIR)/$(T)/lib/x86_64-linux-gnu
+# (toolchain/usr: binutils unpacked here; otherwise the system's aarch64-linux-gnu-*)
+X    ?= $(if $(wildcard $(T)/bin),$(T)/bin/,)aarch64-linux-gnu-
+SRC  := $(wildcard src/*.s) $(wildcard src/*.inc) $(wildcard test/*.s)
+
+# Strict ARMv8.0-A (BCM2711 Cortex-A72 has no AES, PMULL64, SHA2 or LSE).
+# TEST=1 (make test): test/drv.s stands at `_start` and runs routines one by one.
+TEST ?= 0
+# DEBUG=1: src/debug.s (`dbg`, `dbgx`: the serial line) and what the sources say .ifdef DEBUG.
+ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
+	--defsym VIRT=$(if $(filter virt,$(PLAT)),1,0) -I src -I $(B) -I test
+# make CAP=n: no more than n slots in each connection table (to test full ones). TSHARE=n:
+# the TLS table gets 1/2^n of the tables' memory (3). IDLE=n: see os.s. DEBUG=1: see above. (Said to make, not
+# found in the environment; $(B)/opts changes when they do.)
+OPTS := $(strip $(foreach v,CAP TSHARE IDLE DEBUG,$(if $(filter command line,$(origin $(v))),--defsym $(v)=$($(v)))))
+ASFLAGS += $(OPTS)
+
+all: $(B)/kernel8.img
+
+# (the object, its listing and the image hold the private key: for their owner's eyes only
+# from the moment they are made (umask 077), and if they were there before (chmod))
+$(B)/os.o: $(SRC) Makefile
+	@mkdir -p $(B)
+	umask 077; $(X)as $(ASFLAGS) -alms=$(B)/os.lst -o $@ src/os.s
+	@chmod go= $@ $(B)/os.lst
+
+$(B)/os.elf: $(B)/os.o link.ld
+	umask 077; $(X)ld -nostdlib --no-warn-rwx-segments -T link.ld -Map=$(B)/os.map -o $@ $<
+	@chmod go= $@
+
+$(B)/kernel8.img: $(B)/os.elf
+	umask 077; $(X)objcopy -O binary $< $@
+	@chmod go= $@
+	@python3 tools/sizes.py $(X)nm $< $@ $(if $(V),-v,)
+
+# ---- Generated: the certificate and the site, by k15's tools as they are -----------------
+# K15: where k15 is. Its tools/gen.py and tools/pack.py write into $(B)/k15, in NASM's
+# syntax. What os.s includes of that (GEN) tools/inc.py says to GNU as: $(B)/conf.inc,
+# gen.inc, site.inc. What it takes as it is, and what tests read, is copied to where k15
+# has it: $(B)/site.bin, site.json, page80.bin, ca.pem (what clients must trust), name.
+# ($(B)/k15 also has gen.py's ec.inc, step.inc and regs.inc: the private key, its owner's.)
+#
+# CERT: the server's identity, $(CERT)/server.key and server.pem. Made on the first build
+#   (a private CA and a leaf) for NAME (default 127.0.0.1) and the further names of
+#   SAN='a b'; or a real certificate's two files, put there.
+# IP: the address the image answers on: 10.0.2.15 is where QEMU's user network has its
+#   guest (tools/run.sh). This version always has one (IP= is for when it can ask: DHCP).
+# SITE: the folder that is served. P80=redirect: port 80 sends everybody to https://NAME/
+#   (default: it serves the page at /). HSTS=seconds, CACHE=seconds, HEADERS='Name: value':
+#   headers for every file. COMPRESS=0: no file is also packed compressed.
+K15  ?= ../k15
+CERT ?= cert
+IP   ?= 10.0.2.15
+SITE ?= www
+P80  ?= page
+HSTS ?=
+CACHE ?= 600
+HEADERS ?=
+COMPRESS ?= 1
+# (a NAME from the environment that is this machine's own name is not meant for us: WSL
+# exports that to every shell)
+ifeq ($(origin NAME),environment)
+ifeq ($(NAME),$(shell hostname))
+NAME :=
+endif
+endif
+# (they reach the tools by way of the environment, as they are: no shell reads them)
+export CERT NAME SAN P80 HSTS CACHE HEADERS COMPRESS
+
+# OURIP: the address as a number, as it is in a packet when loaded little-endian
+OURIP := $(if $(IP),$(or $(shell python3 -c 'import ipaddress; print("0x" + ipaddress.IPv4Address("$(IP)").packed[::-1].hex())' 2>/dev/null),$(error IP=$(IP) is not an IPv4 address)),)
+ASFLAGS += --defsym GEN=1 $(OURIP:%=--defsym OURIP=%)
+
+N    := $(B)/k15
+GEN  := $(addprefix $(N)/,conf.inc gen.inc ec.inc step.inc regs.inc ca.pem name)
+PACK := $(addprefix $(N)/,site.inc site.bin site.json page80.bin)
+INCS := $(addprefix $(B)/,conf.inc gen.inc site.inc)
+ASIS := $(addprefix $(B)/,site.bin site.json page80.bin ca.pem name)
+ID   := $(CERT)/server.key $(CERT)/server.pem
+$(B)/os.o: $(INCS) $(ASIS) $(B)/ip $(B)/opts
+
+# $(B)/ip, opts, names.conf, site.conf change when the address, the options, the names, or
+# the site's settings and files (names, sizes, times) do
+$(B)/ip: FORCE
+	@mkdir -p $(B)
+	@printf '%s' '$(IP)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
+$(B)/opts: FORCE
+	@mkdir -p $(B)
+	@printf '%s' '$(OPTS)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
+$(B)/names.conf: FORCE
+	@mkdir -p $(B)
+	@echo '$(NAME) $(SAN)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
+$(B)/site.conf: FORCE
+	@mkdir -p $(B)
+	@{ printf '%s\n' '$(SITE)' "$$P80" "$$HSTS" "$$CACHE" "$$HEADERS" "$$COMPRESS"; find $(SITE) -type f -printf '%p %s %T@\n' | sort; } > $@.$$$$; \
+	 if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
+FORCE:
+
+# (an identity that is not there, or not all of it, is made by gen.py before the rest)
+$(ID) &: ;
+$(GEN) &: $(K15)/tools/gen.py $(K15)/tools/ec.py $(ID) $(B)/names.conf
+	@mkdir -p $(N)
+	python3 -B $(K15)/tools/gen.py $(N)
+$(PACK) &: $(K15)/tools/pack.py $(B)/site.conf $(GEN)
+	python3 -B $(K15)/tools/pack.py $(SITE) $(N)
+$(INCS): $(B)/%: $(N)/% tools/inc.py
+	@python3 tools/inc.py $< $@
+$(ASIS): $(B)/%: $(N)/%
+	@cp $< $@
+# The curves' read-only data (src/curves.s): tools/ecgen.py writes $(B)/ec.inc (the curve
+# machine's programs, from k15's tools/ec.py) and $(B)/regs.inc (curve constants and the
+# PRIVATE KEY, from what gen.py wrote).
+$(B)/ec.inc $(B)/regs.inc &: tools/ecgen.py $(K15)/tools/ec.py $(N)/regs.inc
+	@umask 077; python3 -B tools/ecgen.py $(K15) $(B) $(N)/regs.inc
+$(B)/os.o: $(B)/ec.inc $(B)/regs.inc
+# ---- end of the generated files ----------------------------------------------------------
+
+sizes: $(B)/kernel8.img
+	@python3 tools/sizes.py $(X)nm $(B)/os.elf $< -v
+
+dis: all
+	$(X)objdump -d $(B)/os.elf
+
+# The routines against pyca/cryptography, one by one, in QEMU (test/unit.py; ARGS: which).
+# (The image they are in serves test/www: files of every kind the packer tells apart.)
+test:
+	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www
+	python3 test/unit.py build-test $(ARGS)
+
+clean:
+	rm -rf build*
+
+.PHONY: all sizes dis test clean FORCE

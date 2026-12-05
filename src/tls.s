@@ -1,0 +1,398 @@
+// tls.s: `handshake`, `hrrmsg`, `derint`, `thash` — the TLS 1.3 handshake: the ClientHello,
+// a HelloRetryRequest, the key schedule and our flight (port of ../k15/src/tls.asm).
+//
+// In this file: K = the middle of the key schedule's slots (S_... are from there: every slot
+// is one `add` off x28); x19 = the secret that sha.s's routines take. In `handshake`:
+// x22 = the ClientHello (where it came, then where it is in the transcript), later the
+// transcript's end so far; x21 = behind the ClientHello in the transcript: where our
+// ServerHello (or HelloRetryRequest, or the two bytes of an alert) is made.
+// Only `handshake` is called from other files (as in k15); `kx`, `kx1`, `hm32`, `shello`,
+// `thx`, `th1` are this file's own helpers.
+.equ K, SLOTS + 128
+.if (F_HRR - 8) | (S_D - S_ES - 32) | (S_HS - S_D - 32) | (S_TS - S_HS - 32) | (S_TH - S_TS - 32) | (R_Y - R_X - 32)
+  .error "tls.s counts on F_HRR being bit 3, and on which slots are neighbours (`handshake`, `kx`)"
+.endif
+
+// handshake: the ClientHello message at x1 (w2 bytes: what its record holds; up to 300 bytes
+// from x1 can be read whatever w2 is), connection slot x24 (C_ST = 0: no handshake yet).
+// Writes our flight to OB and returns x0 = its end. It is one of:
+//   the ServerHello, a ChangeCipherSpec, and the rest in one sealed record: the keys are in
+//     C_KIV (ours, then the client's: key | iv, 44 bytes each), C_ST = 1, the low four bits
+//     of C_FL2 are 0;
+//   a HelloRetryRequest (the client has x25519, but sent no share for it): F_HRR is set in
+//     C_FL2, and C_KIV holds the ClientHello's hash until the next one comes;
+//   an alert of seven bytes (a client we can't serve): F_CLOSED is set in C_FLG.
+// Keeps x19-x23 (and the fixed x24-x28); clobbers x0-x17, x29, v0-v15, the flags. It calls
+// nothing outside sha.s, aesgcm.s and curves.s.
+handshake:
+        stp x19, x30, [sp, #-32]!
+        stp x21, x22, [sp, #16]
+        mov x22, x1
+        add x0, x28, #TR                 // The transcript. If this is the ClientHello we asked
+        ldrb w3, [x24, #C_FL2]           // for (below), it begins with what stands for the
+        tbz w3, #3, 1f                   // first one, its hash, and with our request, which is
+        mov x19, x2                      // made again from this one (the two have the same
+        movz w4, #0x00fe                 // session id and suites)
+        movk w4, #0x2000, lsl #16
+        str w4, [x0], #4                 // (fe 00 00 20: a message that is a hash of 32 bytes)
+        add x1, x24, #C_KIV
+        mov x2, #32
+        bl copy
+        bl hrrmsg
+        mov x1, x22
+        mov x2, x19
+1:      mov x22, x0                      // the ClientHello, as the transcript has it
+        ldr w8, [x1]                     // (w8 = its first four bytes, as they came: its type
+                                         // and length are judged below, whatever w2 is)
+        bl copy
+        mov x21, x0                      // behind it
+        // What the client offers. Behind the session id, the cipher suites and the compression
+        // methods come the extensions: type, length, data (two bytes each for the first two).
+        // Three matter: the versions (43: TLS 1.3 must be among them), the groups (10: is
+        // x25519 among them?) and the key shares (51: group, length, key; ours is group 29
+        // with 32 bytes). Every length is the client's: an extension counts if all of it lies
+        // inside the ClientHello, and what is looked at inside one lies inside that extension.
+        // (The x25519 share is found by walking the key shares, not by searching for its four
+        // bytes 00 1d 00 20: a client's other key shares are a kilobyte of random-looking
+        // bytes, which can hold those four.)
+        // w2 (0 now: `copy` left it so), bit 0: TLS 1.3 is offered, bit 8: x25519 is.
+        mov x11, #0                      // where the x25519 share's key is (0: nowhere)
+        ldrb w7, [x22, #38]              // w7 = the session id's length (this and the next
+        add x12, x22, x7                 // length are within reach in any case: the transcript
+        ldrh w5, [x12, #39]!             // has room for a ClientHello of any size);
+        rev16 w5, w5                     // x12 = at the cipher suites' length
+        add x9, x12, x5
+        add x9, x9, #2                   // x9 = behind the suites: the compression methods
+        cmp x9, x21
+        b.hs .Lh_seen
+        ldrb w5, [x9]
+        add x0, x9, x5
+        add x0, x0, #3                   // behind them and the extensions' length
+.Lh_ext:
+        add x1, x0, #4
+        cmp x1, x21
+        b.hi .Lh_seen
+        ldr w5, [x0]
+        rev w5, w5                       // which it is, and its length
+        add x1, x1, w5, uxth             // where this extension ends
+        cmp x1, x21
+        b.hi .Lh_seen
+        lsr w5, w5, #16
+        add x0, x0, #6                   // (behind a length of two bytes)
+        cmp w5, #51
+        b.eq .Lh_ks
+        mov w4, #0x1d00                  // The groups: is x25519 among them?
+        cmp w5, #10
+        b.eq .Lh_list
+        cmp w5, #43
+        b.ne .Lh_nxt
+        sub x0, x0, #1                   // The versions (after a length of one byte): is TLS
+        mov w4, #0x0403                  // 1.3 among them?
+.Lh_list:
+        add x5, x0, #2                   // (is the word w4 among the words up to the extension's end?)
+        cmp x5, x1
+        b.hi .Lh_nxt
+        ldrh w3, [x0], #2
+        cmp w3, w4
+        b.ne .Lh_list
+        orr w2, w2, w4                   // (03 04 has bit 0 and not bit 8, 00 1d bit 8 and not bit 0)
+.Lh_nxt:
+        mov x0, x1
+        b .Lh_ext
+.Lh_ks: add x5, x0, #36                  // The key shares: group, length, key
+        cmp x5, x1
+        b.hi .Lh_nxt
+        ldr w5, [x0], #4
+        rev w5, w5
+        eor w3, w5, #0x20
+        cmp w3, #0x1d0, lsl #12          // (x25519, 32 bytes: 00 1d 00 20)
+        csel x11, x0, x11, eq
+        add x0, x0, w5, uxth
+        b .Lh_ks
+        // A client we can't serve is told so, and that is the connection: one that has no
+        // TLS 1.3 (an alert "protocol version"), one that does not name our cipher suite,
+        // one that has no x25519, or sent no share for it after being asked ("handshake
+        // failure"), or one whose share makes the shared secret all zeros ("illegal
+        // parameter", RFC 8446, 7.4.2). It gets nothing that only looks like an answer.
+        // (w3 = the alert's two bytes: 02, fatal, and which it is.)
+.Lh_seen:
+        mov w3, #0x0a02                  // (10, "unexpected message": the first is a
+        rev w5, w8                       // ClientHello, type 1, RFC 8446, 4)
+        eor w5, w5, #0x01000000          // (w5 = the length it says, if that is its type)
+        lsr w6, w5, #24
+        cbnz w6, .Lh_no
+        mov w3, #0x4602                  // (70)
+        tbz w2, #0, .Lh_no
+        mov w3, #0x3202                  // (50, "decode error": a session id is 32 bytes at
+        sub x4, x21, x22                 // most, RFC 8446, 4.1.2: our ServerHello has the
+        sub w4, w4, #4                   // client's, and with a longer one its lengths would
+        cmp w7, #32                      // not fit their one byte; and the message is as long
+        ccmp w5, w4, #0, ls              // as it says, which is what the record holds: 01, and
+        b.ne .Lh_no                      // in three bytes its length without these four)
+        mov w3, #0x2f02                  // (47, "illegal parameter": of compression methods
+        ldrh w6, [x9]                    // there is one, none: 01 00, RFC 8446, 4.1.2. TLS 1.3
+        cmp w6, #1                       // is among the client's versions, so it has
+        b.ne .Lh_no                      // extensions, and x9 is where these are)
+        mov w3, #0x2802                  // (40)
+1:      add x6, x12, #4                  // Ours, 13 01 (AES-128-GCM), among the client's cipher
+        cmp x6, x9                       // suites (two bytes each, from behind their length up
+        b.hi .Lh_no                      // to x9: they lie inside the ClientHello, or TLS 1.3
+        ldrh w6, [x12, #2]!              // would not have been found behind them)
+        cmp w6, #0x113
+        b.ne 1b
+        cbnz x11, .Lh_has
+        ldrb w6, [x24, #C_FL2]
+        tbnz w6, #3, .Lh_no              // (asked once already)
+        tbz w2, #8, .Lh_no
+        // No share for x25519, but the client has it: it is asked for a ClientHello with
+        // one (a HelloRetryRequest, which is all of our flight this time). The connection
+        // goes on waiting for a ClientHello, and keeps, where its keys will be, the hash of
+        // this one: the transcript has that in its place.
+        orr w6, w6, #F_HRR
+        strb w6, [x24, #C_FL2]
+        add x0, x24, #C_KIV
+        mov x1, x22
+        sub x2, x21, x22
+        bl sha256
+        mov x0, x21                      // (made where a ServerHello is, and sent as one is,
+        bl hrrmsg                        // with nothing behind it to seal: x22 is still the
+        b .Lh_send                       // ClientHello, before it)
+.Lh_no: strh w3, [x21]                   // An alert: its two bytes, where a ServerHello is
+        ldrb w4, [x24, #C_FLG]           // made, go out as that does (and as little behind
+        orr w4, w4, #F_CLOSED            // them), but in a record of alerts: 15 03 03 00 02
+        strb w4, [x24, #C_FLG]           // (our FIN goes with it: `tcp_fin`)
+        mov w2, #2
+        mov w5, #0x0315
+        b .Lh_rec
+.Lh_has:
+        add x0, x28, #E                  // a fresh secret: our X25519 scalar
+        mov x2, #4
+        bl rand
+        add x0, x21, #6                  // ServerHello (RFC 8446, 4.1.3): a random of our own
+        mov x2, #4                       // behind where its type, length and version go,
+        bl rand
+        mov w6, #86                      // these, the client's session id, our suite, the
+        bl shello                        // extensions, the key share's header ...
+        mov x1, x11
+        bl xdh                           // ... + our key share; R_X = the shared secret
+        mov w3, #0x2f02                  // (47)
+        b.eq .Lh_no
+        mov x4, x0                       // the ServerHello's end (`copy` keeps x4). Behind it:
+        add x1, x27, #EECERT - robase    // EncryptedExtensions + Certificate
+        mov x2, #EECERT_LEN
+        bl copy
+        mov x22, x0
+        add x1, x28, #TR                 // The transcript's hash starts over: from its
+        ldp q0, q1, [x28, #HT]           // beginning, with the state every hash begins with
+        bl th1                           // TH = the hash as far as the ServerHello
+        // The key schedule: what comes before the shared secret is the same every time
+        // (boot made it: `secrets`). x0 is left by each call 32 bytes behind what it made,
+        // which is where the next thing goes, if the slots' order lets it.
+        add x19, x28, #K + S_D1
+        add x0, x28, #K + S_HS
+        add x1, x28, #R_X
+        bl hm32                          // HS = the handshake secret
+        add x1, x27, #L_SHTS - robase
+        bl kx                            // TS = the server handshake traffic secret (of HS)
+        add x1, x27, #L_DER - robase     // What the master secret is derived from (of HS), for
+        add x3, x28, #K + S_EH           // a moment where the hash was (it has served, and
+        bl expand                        // the next one comes there)
+        sub x19, x0, #32
+        add x0, x28, #K + S_ES
+        add x1, x28, #K + S_Z
+        bl hm32                          // ES = the master secret
+        add x19, x28, #K + S_TS
+        add x1, x27, #L_FIN - robase
+        mov x3, #0
+        bl expand                        // D = the finished key (of TS)
+        add x0, x28, #KH
+        bl keys                          // KH = the handshake key and iv (of TS)
+        bl thx                           // TH = the hash as far as the Certificate
+        add x0, x28, #CVB                // CertificateVerify content: 64 spaces | context | hash
+        movi v0.16b, #0x20
+        stp q0, q0, [x0], #32
+        stp q0, q0, [x0], #32
+        add x1, x27, #CVCTX - robase
+        mov x2, #34
+        bl copy
+        ldp q0, q1, [x28, #K + S_TH]
+        stp q0, q1, [x0]
+        sub x1, x0, #98
+        mov x2, #130                     // the hash to sign: over the last 32 bytes of what
+        bl sha256                        // it is the hash of (`sha256` has read them by then)
+        sub x1, x0, #32
+        bl sign                          // r and s
+        add x0, x22, #10                 // The CertificateVerify message: 0f 00 00 n+6 | 04 03 |
+        add x1, x28, #R_X                // 00 n+2 | 30 n | r | s, the two as DER INTEGERs (n
+        bl derint                        // bytes)
+        add x1, x1, #32
+        bl derint
+        sub x2, x0, x22                  // n + 10: at byte 3 it is 4 too many, at byte 7 it is
+        movz x4, #0x000f                 // 8 too many, which the constant has taken off (and
+        movk x4, #0xfc00, lsl #16        // the first carries into the 03 behind it, a 04 then):
+        movk x4, #0x0303, lsl #32        // 0f 00 00 -4 | 03 03 00 -8
+        movk x4, #0xf800, lsl #48
+        add x4, x4, x2, lsl #24
+        add x4, x4, x2, lsl #56
+        str x4, [x22]
+        lsl w2, w2, #8                   // 30 n: 0x30 + ((n + 10) << 8) - (10 << 8)
+        sub w2, w2, #0x9d0
+        strh w2, [x22, #8]
+        mov x22, x0
+        bl thx                           // TH = the hash as far as CertificateVerify
+        movz w4, #0x0014                 // Finished: 14 00 00 20, and the HMAC of that hash
+        movk w4, #0x2000, lsl #16        // under the finished key
+        str w4, [x22], #4
+        mov x0, x22
+        add x19, x28, #K + S_D
+        add x1, x28, #K + S_TH
+        bl hm32
+        mov x22, x0                      // the transcript's end
+        bl thx                           // TH = the hash of all of it
+        add x0, x28, #K + S_D
+        add x1, x27, #L_CATS - robase
+        bl kx                            // D = the client application traffic secret (of ES)
+        add x0, x0, #32
+        add x1, x27, #L_SATS - robase
+        bl kx1                           // TS = the server application traffic secret (of ES)
+        sub x19, x0, #32
+        add x0, x28, #KA
+        bl keys                          // our key and iv,
+        sub x19, x19, #S_TS - S_D
+        sub x0, x0, #20
+        bl keys                          // and behind them the client's
+        add x0, x24, #C_KIV              // (`keys` writes 20 bytes too many: not into the
+        add x1, x28, #KA                 // connection)
+        mov x2, #88
+        bl copy
+        ldrb w4, [x24, #C_FL2]
+        and w4, w4, #0xf0                // (the window's shift stays)
+        strb w4, [x24, #C_FL2]
+        mov w4, #1                       // (C_ST was 0: its handshake is done)
+        str w4, [x24, #C_ST]
+        // The flight: the message at x21 (a ServerHello or a HelloRetryRequest: its fourth
+        // byte is its length without the first four, as a session id is 32 bytes at most), in
+        // a record: 16 03 03 00 and its length.
+.Lh_send:
+        ldrb w2, [x21, #3]
+        add w2, w2, #4
+        mov w5, #0x0316
+.Lh_rec:
+        movk w5, #0x0003, lsl #16        // (w2 bytes at x21 in a record of type w5)
+        add x0, x28, #OB
+        orr x4, x5, x2, lsl #32
+        str x4, [x0], #5                 // (and three bytes more, which the message covers)
+        mov x1, x21
+        bl copy
+        subs x2, x22, x1                 // What lies behind it in the transcript, as far as its
+        b.ls .Lh_out                     // end x22 (HelloRetryRequest, alert: x22 is before it):
+        sub x4, x5, #2                   // Behind the ServerHello's record a ChangeCipherSpec,
+        movk x4, #0x0101, lsl #32        // 14 03 03 00 01 01, whatever the client is: it is to
+        str x4, [x0], #6                 // pass over one at any time before our Finished (RFC
+        mov w3, #0                       // 8446, 5), and to what stands in between and takes
+        mov w4, #0x16                    // this for TLS 1.2, what follows is then that
+        add x19, x28, #KH                // connection's encrypted rest (D.4). Then the rest in
+        bl seal                          // one record of handshake messages, number 0, under
+.Lh_out:                                 // the handshake key. x0 = the flight's end
+        ldp x21, x22, [sp, #16]
+        ldp x19, x30, [sp], #32
+        ret
+
+// kx: `expand` with the secret that was made last, which lies in the slot before the one
+// x0 says (x19 = x0 - 32), and with the transcript's hash for its context; kx1: with the
+// secret that x19 says already. x0, x1 and what they give: as `expand`.
+kx:     sub x19, x0, #32
+kx1:    add x3, x28, #K + S_TH
+        b expand
+
+// hm32: `hmac` of the 32 bytes at x1 (x0, x19 and what it gives: as `hmac`).
+hm32:   mov x2, #32
+        b hmac
+
+// hrrmsg: a HelloRetryRequest for the ClientHello at x22, to x0 (which moves on): a
+// ServerHello as we make them (`shello`), but with the random that says what it is,
+// SHA-256("HelloRetryRequest"), and of the key share only the group we want one for.
+// Keeps x18 and up but x29; clobbers x1-x17, x29, v0-v3, the flags; two bytes behind where
+// x0 ends are written too. (k15's takes the ClientHello in rsi; nothing outside this file
+// calls it.)
+hrrmsg: mov x29, x30
+        add x0, x0, #6                   // (behind the type, length and version)
+        add x1, x27, #L_HRR - robase
+        mov x2, #17
+        bl sha256
+        mov w6, #52
+        bl shello
+        mov w3, #12
+        sturb w3, [x0, #-15]             // twelve bytes of extensions,
+        mov w3, #2
+        sturb w3, [x0, #-5]              // two of key share,
+        sub x0, x0, #2                   // and no key's length behind the group
+        ret x29
+
+// shello: a ServerHello but for its random and its key: x0 = behind the random (38 bytes
+// into the message), x22 = the ClientHello, w6 = the message's length without its first
+// four bytes and without the session id (86; 52 for a HelloRetryRequest). Writes the first
+// six bytes (type 2, the length in one byte, the version 03 03: ours, not the client's)
+// before the random, and behind it the client's session id with its length, our cipher
+// suite, the extensions' length, the version and the key share's header (SHTAIL). Of the
+// client's bytes only the session id is taken. Returns x0 = behind that: where the key
+// goes. Clobbers x1-x3, x16, x17.
+shello: mov x17, x30
+        add x1, x22, #38
+        ldrb w2, [x1]
+        add w3, w2, w6
+        lsl w3, w3, #24
+        orr w3, w3, #2
+        stur w3, [x0, #-38]              // 02 00 00 and the length
+        mov w3, #0x0303
+        sturh w3, [x0, #-34]
+        add x2, x2, #1
+        bl copy                          // the session id behind its length
+        add x1, x27, #SHTAIL - robase
+        mov x2, #19
+        mov x30, x17
+        b copy
+
+// derint: the 32-byte number at x1 (little-endian; x1 is kept) as a DER INTEGER to x0,
+// which moves on: no more bytes than it takes, and a zero byte in front if the first has
+// its top bit set. Clobbers x2-x4 and the flags; up to two bytes behind where x0 ends are
+// written too. (r and s of a signature: nothing secret decides what is done here.)
+derint: mov w2, #32
+1:      sub w2, w2, #1
+        ldrb w4, [x1, x2]                // the first byte that is not zero (or the last one)
+        cbnz w4, 2f
+        cbnz w2, 1b
+2:      add w3, w2, w4, lsr #7           // so many bytes behind the first of what is written
+        lsl w3, w3, #8
+        add w3, w3, #0x102               // 02, their number,
+        str w3, [x0], #2                 // (and two zero bytes:
+        add x0, x0, x4, lsr #7           // the first stays, if the top bit asks for it)
+3:      ldrb w4, [x1, x2]
+        strb w4, [x0], #1
+        subs w2, w2, #1
+        b.pl 3b
+        ret
+
+// thx: `thash` for the transcript's end in x22 (`handshake` has it there).
+thx:    mov x4, x22
+// thash: S_TH = SHA-256 of the transcript, which lies from TR up to x4. The transcript is
+// hashed as it grows: TSH is its state after the whole blocks before TPOS, and each call
+// takes in the whole blocks that have come since, then finishes a copy of that state.
+// th1: the same for a transcript that begins anew: x1 = TR, v0 | v1 = the state HT.
+// Returns x0 = behind S_TH. Clobbers x0-x17, x29, v0-v3, the flags.
+thash:  ldr x1, [x28, #TPOS]
+        ldp q0, q1, [x28, #TSH]
+th1:    mov x29, x30
+        stp q0, q1, [x28, #SH]           // (`shablk` works on the state at SH)
+        add x3, x28, #TR
+        sub x3, x4, x3                   // the transcript's length
+        sub x2, x4, x1
+        lsr x2, x2, #6
+        bl shablk
+        str x1, [x28, #TPOS]
+        ldp q0, q1, [x28, #SH]
+        stp q0, q1, [x28, #TSH]
+        bl shaend
+        add x0, x28, #K + S_TH
+        mov x30, x29
+        b shaout

@@ -1,0 +1,8 @@
+# build*/ is generated (the image holds the private key); cert*/ holds private keys
+build*/
+cert*/
+*.key
+*.pem
+toolchain/
+__pycache__/
+CLAUDE.md

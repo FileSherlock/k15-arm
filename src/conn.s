@@ -1,0 +1,120 @@
+// conn.s: `find`, `hold`, `own`, `prf`, `ckx` — the tables of connections, the keyed hash
+// that places them, and the SYN cookie (port of ../k15/src/conn.asm; IPv4 only: no `prf6`).
+//
+// In this file: x24 = a slot, x25 = FR. Nothing here touches x0-x3 (`prf` reads x1).
+
+// (A slot's first eight bytes are all that say whose it is and since when: one load.)
+.if C_IP | (C_PORT - 4) | (C_AGE - 7) | (IDLE > 254) | (BUCKET - 16)
+  .error "conn.s takes a slot's first qword for address, port, flags and C_AGE; IDLE <= 254, BUCKET = 16"
+.endif
+
+// find: x24 = the slot of the connection the packet in FR belongs to, and cc. If it has
+// none: cs, and x24 = the slot a new one would get, or 0 (then also eq) if there is no room
+// for it. HKO = the hash of its addresses and ports (`prf`); CLAIMQ = the first eight bytes
+// of the slot a new one would get, as they were seen here.
+// Keeps x0-x3 (and x18 up); clobbers x4-x17, v0-v7.
+// A connection is in one of two buckets of BUCKET slots, picked by two words of the keyed
+// hash of its address and ports (clients can't aim at each other's buckets). A new one goes
+// into the bucket with more free slots (the first, if they have as many; the last free slot
+// of the bucket). If both are full, it takes the place of the connection in them that has
+// been quiet for the longest, if that is longer than IDLE (about an hour): such a client
+// has probably gone without saying so. If none has, the new one is refused.
+// Each slot is looked at once (`own`: its first eight bytes, in one load), and what is said
+// of it is said of that look: CLAIMQ is the slot as it was found free or quiet, to the bit,
+// for a taker that asks for the slot in one step, if it still is so (x86: `lock cmpxchg` in
+// `tcp.make`; here `ldaxr`/`stlxr`, should a second processor ever take slots).
+// The slots are ranked in one number, the smaller the better: a free one is minus the free
+// ones seen in its bucket so far (so the second bucket's win only once they are more than
+// the first's), one in use (C_AGE - NOW - 2) mod 256, which is 254 - how long it has been
+// quiet: less than 254 - IDLE if that is longer than IDLE. (But not all of 255 units, which
+// makes 255: the next packet of its own, a unit on, would leave C_AGE as it is, and it is by
+// changing C_AGE that its processor says "in use": `hold`.)
+find:   mov x17, x30
+        ldur q0, [x25, #22]
+        bl prf_fr
+        str q0, [x28, #HKO]
+        ldrb w4, [x25, #P_PORTS + 2]     // (our port: 0x0050 or 0x01bb)
+        ldp x10, x11, [x28, #PT]         // the table for port 80: where, how many buckets,
+        mov w5, #PSLOT * BUCKET          // and a bucket's bytes;
+        cbz w4, 1f
+        ldp x10, x11, [x28, #TT]         // or the one for TLS
+        mov w5, #TSLOT * BUCKET
+1:      fmov x12, d0                     // the hash's first two words
+        ldrb w8, [x28, #NOW]
+        add w8, w8, #2
+        mov w14, #254 - IDLE             // w14 = the best rank so far,
+        mov x13, #0                      // x13 = the slot that has it
+        mov w15, #2 * BUCKET             // w15 = slots to look at
+2:      ror x12, x12, #32                // A bucket's number: (hash * buckets) >> 32, of the
+        umulh x24, x12, x11              // first word, then of the second (each time with the
+        madd x24, x24, x5, x10           // other below it, as a fraction)
+        mov w16, #0                      // w16 = - free ones seen in it
+3:      bl own                           // x9 = its first eight bytes
+        b.eq 9f                          // found (cc)
+        sub x4, x9, x8, lsl #56
+        lsr x4, x4, #56                  // its rank if it is in use (the top byte: C_AGE's),
+        cbnz w9, 4f
+        sub w16, w16, #1
+        mov w4, w16                      // and if it is free (no address)
+4:      cmp w4, w14
+        b.ge 5f
+        mov w14, w4
+        mov x13, x24
+        str x9, [x28, #CLAIMQ]
+5:      add x24, x24, x5, lsr #4         // (the next slot: a 16th of a bucket on)
+        sub w15, w15, #1
+        tst w15, #BUCKET - 1
+        b.ne 3b
+        cbnz w15, 2b                     // then the second bucket
+        subs x24, x13, #0                // (cs; eq: no slot)
+9:      ret x17
+
+// hold: the slot at x24, which `find` says is the connection's whose packet is in FR, is in
+// use from here on: its C_AGE says now, and w4 = what it said (when the client was last
+// heard). eq unless the slot is another connection's by now.
+// This is the owner's half of how a slot changes hands between processors (`find` has the
+// taker's): before anything is done with a connection, for a packet of its client's or
+// because its timer has run (`tqrun`), its processor says "in use" by changing one of the
+// eight bytes a taker asks for, and then looks, in one load, whether the slot still is this
+// connection's. (One processor, for now: the byte is read and written in two steps. With
+// more, they are one: `ldaxrb`/`stlxrb` on C_AGE, where x86 has `xchg`.)
+// own: only that look: eq if the slot at x24 is the connection's whose packet is in FR.
+// x9 = the slot's first eight bytes, as that look saw them. (And cc, always: `find`.)
+// Both keep x0-x3 and x5 (and x8, x10 up); clobber x6, x7, x9 (`hold`: and w4).
+hold:   ldrb w6, [x28, #NOW]
+        ldrb w4, [x24, #C_AGE]
+        strb w6, [x24, #C_AGE]
+        // falls through
+own:    ldr x9, [x24]
+        ldur w6, [x25, #P_IP]
+        ldrh w7, [x25, #P_PORTS]
+        orr x6, x6, x7, lsl #32          // the client's address and port, as a slot has them
+        eor x6, x6, x9
+        tst x6, #0xffffffffffff          // (not its flags, nor C_AGE)
+        ret
+
+// prf: v0 = a keyed hash of the client's address and ports and ours (twelve bytes of the
+// frame at x1, behind four of zero; `find` keeps it in HKO): AES as `aesr` does it, with
+// eleven round keys that are simply random, made at boot (HKS; they never leave this
+// machine, and of the hash a client sees no more than the cookie). Its four words pick the
+// two buckets (0, 1), make the cookie (2: W) and place a segment kept for later and a SYN
+// of late (3). Keeps all but x9 and v1-v7 (x1 too).
+// prf_fr: the same of the 16 bytes in v0, the first four of which count as zero.
+prf:    ldur q0, [x1, #22]               // (four bytes of the IP header that do not count)
+prf_fr: mov v0.s[0], wzr
+        add x9, x28, #HKS
+        b aesr
+
+// ckx: w4 = 0 (and eq) if the packet in FR is the first after a SYN-ACK of ours: its ack
+// is the cookie for its sequence number (see `tcp`, where a SYN is answered). Bits HINT of
+// w4 are 0 if it acknowledges a SYN-ACK of ours at all. (P_SEQ and P_ACK as `tcp` has
+// turned them; HKO as `find` left it.) Keeps all but x4 and x16.
+ckx:    ldur w4, [x25, #P_SEQ]
+        sub w4, w4, #1
+        ldr w16, [x28, #HKO + 8]
+        eor w4, w16, w4, lsl #14
+        ldur w16, [x25, #P_ACK]
+        sub w16, w16, #1
+        eor w4, w4, w16
+        ands w4, w4, #-64                // (the low six bits are what the SYN-ACK noted, not W)
+        ret

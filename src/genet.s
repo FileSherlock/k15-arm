@@ -1,0 +1,241 @@
+// genet.s: `nicinit`, `nicrx`, `txbuf`, `txgo`, `txkick` — the Raspberry Pi 4's Ethernet: the
+// BCM2711's GENET v5 with a BCM54213PE on its MDIO bus (address 1), polled: no interrupts.
+// After U-Boot's drivers/net/bcmgenet.c (the order of things, ring 16, the indices) and
+// Linux's bcmgenet.h and broadcom.c (the names). NOT RUN ANYWHERE YET: QEMU has no GENET.
+//
+// The 2 MiB block boot gives us (not cached: the card reads and writes it behind our back):
+// 256 receive buffers of 2 KiB, then 256 transmit buffers of 2 KiB. Descriptor i of a ring
+// is buffer i for good. What says how far we are is the card's own registers: no state
+// here but where the transmit buffers are (NICB).
+.equ NICB,              NST + 16        // qword: the transmit buffers
+
+.equ GENET_HI,          GENET >> 16     // (GENET = 0xfd580000)
+.equ SYS_PORT_CTRL,     0x0004          // PORT_MODE_EXT_GPHY = 3
+.equ SYS_RBUF_FLUSH_CTRL, 0x0008
+.equ EXT_RGMII_OOB_CTRL, 0x008c         // RGMII_LINK 1 << 4, OOB_DISABLE 1 << 5,
+                                        // RGMII_MODE_EN 1 << 6, ID_MODE_DIS 1 << 16
+.equ RBUF_CTRL,         0x0300          // RBUF_ALIGN_2B = 2
+.equ RBUF_TBUF_SIZE_CTRL, 0x03b4
+.equ UMAC_CMD,          0x0808          // TX_EN 1, RX_EN 2, speed << 2 (0: 10, 1: 100, 2: 1000), PROMISC 1 << 4,
+                                        // SW_RESET 1 << 13, LCL_LOOP_EN 1 << 15
+.equ UMAC_MAC0,         0x080c
+.equ UMAC_MAC1,         0x0810
+.equ UMAC_MAX_FRAME_LEN, 0x0814
+.equ UMAC_TX_FLUSH,     0x0b34
+.equ MDIO_CMD,          0x0e14          // START_BUSY 1 << 29, RD 2 << 26, WR 1 << 26,
+                                        // PHY << 21, register << 16, data
+.equ RDMA,              0x2000          // receive: 256 descriptors of 12 bytes (length and
+.equ TDMA,              0x4000          // status, address low, high), then the rings' registers,
+.equ RING16,            0x1000          // 0x40 each: those of ring 16 (the default one) are here
+.equ DMA_PROD_INDEX_R,  RING16 + 0x08   // RDMA_PROD_INDEX: frames the card has put in
+.equ DMA_CONS_INDEX_R,  RING16 + 0x0c   // RDMA_CONS_INDEX: frames we have taken out
+.equ DMA_CONS_INDEX_T,  RING16 + 0x08   // TDMA_CONS_INDEX: frames the card has sent
+.equ DMA_PROD_INDEX_T,  RING16 + 0x0c   // TDMA_PROD_INDEX: frames we have put in
+.equ DMA_RING_BUF_SIZE, RING16 + 0x10
+.equ DMA_START_ADDR,    RING16 + 0x14
+.equ DMA_END_ADDR,      RING16 + 0x1c
+.equ DMA_MBUF_DONE_THRESH, RING16 + 0x24
+.equ DMA_XON_XOFF_FLOW, RING16 + 0x28   // RDMA_XON_XOFF_THRESH, TDMA_FLOW_PERIOD
+.equ DMA_READ_PTR_R,    RING16 + 0x2c   // RDMA_READ_PTR, TDMA_WRITE_PTR
+.equ DMA_WRITE_PTR_R,   RING16 + 0x00   // RDMA_WRITE_PTR, TDMA_READ_PTR
+.equ DMA_RING_CFG,      RING16 + 0x40   // (behind the 17 rings: what all of them share)
+.equ DMA_CTRL,          RING16 + 0x44   // DMA_EN 1, ring 16's buffers 1 << 17
+.equ DMA_SCB_BURST_SIZE, RING16 + 0x4c
+.equ MBOX_HI,           MBOX >> 16      // (MBOX = 0xfe00b880: read 0x00, status 0x18, write 0x20)
+
+// nicinit: the card made ready, x0 = the block (zeroed). Our address goes to MAC. Waits for
+// the cable: a server without one has nothing to do. Clobbers x0-x15, the flags.
+nicinit:
+        mov x15, x30
+        mov w1, #32                      // Our address is the firmware's to say: a message
+        str w1, [x0]                     // of 32 bytes on its property channel (8): tag
+        movz w1, #0x0001, lsl #16        // 0x00010003, "get board MAC address", with room
+        movk w1, #0x0003                 // for 8 bytes of answer (the rest is zeros)
+        mov w2, #8
+        stp w1, w2, [x0, #8]
+        movz x8, #MBOX_HI, lsl #16
+        movk x8, #MBOX & 0xffff
+1:      ldr w1, [x8, #0x18]
+        tbnz w1, #31, 1b                 // (the mailbox is full)
+        orr w1, w0, #0xc0000000          // where the firmware sees that memory,
+        orr w1, w1, #8                   // and the channel
+        str w1, [x8, #0x20]
+2:      ldr w2, [x8, #0x18]
+        tbnz w2, #30, 2b                 // (it is empty: no answer yet)
+        ldr w2, [x8]
+        cmp w2, w1
+        b.ne 2b                          // (not the answer to this)
+        ldur x10, [x0, #20]
+        str x10, [x28, #MAC]             // (six bytes, and two that nobody reads)
+
+        movz x8, #GENET_HI, lsl #16
+        add x9, x27, #GTAB - robase
+        bl gtab                          // the MAC reset, both rings laid out, both stopped
+        add x4, x8, #RDMA
+        add x5, x8, #TDMA
+        ldr w1, [x4, #DMA_PROD_INDEX_R]  // (the card's counts can't be set to 0: ours
+        str w1, [x4, #DMA_CONS_INDEX_R]  // start where they are)
+        ldr w1, [x5, #DMA_CONS_INDEX_T]
+        str w1, [x5, #DMA_PROD_INDEX_T]
+        rev w1, w10
+        str w1, [x8, #UMAC_MAC0]
+        lsr x1, x10, #32
+        rev16 w1, w1
+        str w1, [x8, #UMAC_MAC1]
+        mov w1, #0x8000                  // every descriptor gets its buffer; a receive one
+        movk w1, #0x0800, lsl #16        // says: the card's (DMA_OWN), 2048 bytes of room
+        add x3, x0, #0x80, lsl #12       // (the transmit buffers: 512 KiB on)
+        str x3, [x28, #NICB]
+        mov x6, x3
+3:      stp w1, w0, [x4], #8
+        str wzr, [x4], #4
+        stp wzr, w3, [x5], #8
+        str wzr, [x5], #4
+        add x3, x3, #2048
+        add x0, x0, #2048
+        cmp x0, x6
+        b.ne 3b
+        bl gtab                          // both rings go
+
+        // The PHY, as Linux has it for this board ("rgmii-rxid": bcm54xx_config_clock_delay):
+        // it delays the receive clock (shadow 7 of register 0x18: read by writing 0x7007;
+        // SKEW_EN = bit 8, written with WREN = bit 15), and not the transmit clock (shadow 3
+        // of register 0x1c, GTXCLK_EN = bit 9: written with bit 15), which the MAC delays.
+        // It is not reset: what it has from power-on (negotiate, every speed) is what we want.
+        movz w1, #0x0418, lsl #16
+        movk w1, #0x7007
+        bl mdio
+        movz w1, #0x0818, lsl #16
+        bl mdio
+        mov w1, #0x8107
+        orr w1, w1, w0
+        movk w1, #0x0418, lsl #16
+        bl mdio
+        movz w1, #0x041c, lsl #16
+        movk w1, #0x0c00
+        bl mdio
+        movz w1, #0x081c, lsl #16
+        bl mdio
+        movz w1, #0x041c, lsl #16
+        movk w1, #0x8c00
+        bfxil w1, w0, #0, #9
+        bl mdio
+5:      movz w1, #0x0801, lsl #16        // BMSR: until the link is up and negotiated
+        bl mdio
+        mov w1, #0x24
+        bics w1, w1, w0
+        b.ne 5b
+        ldr w1, [x8, #EXT_RGMII_OOB_CTRL] // The MAC's side of the wires to the PHY: RGMII
+        orr w1, w1, #0x70                // (RGMII_MODE_EN), the link is there (RGMII_LINK),
+        eor w1, w1, #0x20                // no word of it in the frames (OOB_DISABLE off),
+        and w1, w1, #~(1 << 16)          // the transmit clock delayed (ID_MODE_DIS off)
+        str w1, [x8, #EXT_RGMII_OOB_CTRL]
+        movz w1, #0x0819, lsl #16        // Auxiliary status: what was agreed, bits 8-10:
+        bl mdio                          // 6, 7: 1000; 3, 5: 100; 1, 2: 10 Mbit/s (full
+        ubfx w0, w0, #8, #3              // duplex is taken for granted: a switch's)
+        cmp w0, #3
+        cset w1, hs
+        cmp w0, #6
+        cinc w1, w1, hs
+        lsl w1, w1, #2
+        orr w1, w1, #0x10                // (CMD_PROMISC: every frame comes up, and `tcp` looks
+        str w1, [x8, #UMAC_CMD]          // at whom it is for. Every other driver either sets
+        orr w1, w1, #3                   // this or the card's address filters: nothing says
+        str w1, [x8, #UMAC_CMD]          // that it hears broadcasts, ARP's, without.) The MAC
+        ret x15                          // at that speed, and on: TX_EN | RX_EN
+
+// mdio: the PHY's register as w1 says (2 << 26 to read or 1 << 26 to write, register << 16,
+// data); w0 = what was read. x8 = GENET. Clobbers w1.
+mdio:   orr w1, w1, #1 << 21             // PHY 1
+        str w1, [x8, #MDIO_CMD]
+        orr w1, w1, #1 << 29
+        str w1, [x8, #MDIO_CMD]          // START_BUSY
+1:      ldr w0, [x8, #MDIO_CMD]
+        tbnz w0, #29, 1b
+        and w0, w0, #0xffff
+        ret
+
+// gtab: the registers the table at x9 names get its values, each with some time behind it
+// (U-Boot waits 10 us after some): pairs of offset (a halfword; 0 ends) and value (a
+// dword). x8 = GENET; x9 moves on past the end. Clobbers w1-w3.
+gtab:   ldrh w1, [x9], #2
+        cbz w1, 2f
+        ldr w2, [x9], #4
+        str w2, [x8, x1]
+        mov w3, #0x8000
+1:      subs w3, w3, #1
+        b.ne 1b
+        b gtab
+2:      ret
+
+// nicrx: the next frame the card has for us to FR (and up to 31 bytes behind it), its
+// length (1514 at most) to RXLEN; ne. eq: there is none, or it was damaged or too long and
+// is dropped. Clobbers x0-x3, x8-x13, v0, v1.
+nicrx:  movz x8, #GENET_HI, lsl #16
+        movk x8, #RDMA
+        ldr w9, [x8, #DMA_PROD_INDEX_R]
+        ldr w10, [x8, #DMA_CONS_INDEX_R]
+        eor w9, w9, w10
+        ands w3, w9, #0xffff
+        b.eq 3f
+        and w11, w10, #0xff
+        add w11, w11, w11, lsl #1
+        add x11, x8, x11, lsl #2         // its descriptor
+        ldp w12, w1, [x11]
+        ubfx w2, w12, #16, #12           // the length, with two bytes of padding in front
+        sub w2, w2, #2                   // (RBUF_ALIGN_2B)
+        mov w13, #1518
+        tst w12, #0x1f                   // overrun, CRC, RXER, not an octet, too long
+        ccmp w2, w13, #2, eq
+        csel w3, wzr, w3, hi             // (not one to take)
+        b.hi 2f
+        sub w13, w13, #4                 // (if the card counts the CRC in, which Linux says
+        cmp w2, w13                      // it doesn't unless CMD_CRC_FWD: a frame of 1514
+        csel w13, w13, w2, hi            // bytes still is one; what is longer than that
+        str w13, [x28, #RXLEN]           // without it is cut short, and `tcp` drops it)
+        add x1, x1, #2
+        mov x0, x25
+1:      ldp q0, q1, [x1], #32
+        stp q0, q1, [x0], #32
+        subs w2, w2, #32
+        b.hi 1b
+2:      add w10, w10, #1
+        str w10, [x8, #DMA_CONS_INDEX_R] // the buffer is the card's again
+        cmp w3, #0
+3:      ret
+
+// txbuf: x19 = where to build the next frame to send (2 KiB of room): each frame has its
+// own buffer, the next of 256 in a circle; while the card still has all of them, wait.
+// Clobbers x16, x17.
+txbuf:  movz x16, #GENET_HI, lsl #16
+        movk x16, #TDMA
+1:      ldr w17, [x16, #DMA_CONS_INDEX_T]
+        ldr w19, [x16, #DMA_PROD_INDEX_T]
+        sub w17, w19, w17
+        tst w17, #0xff00
+        b.ne 1b
+        and x19, x19, #0xff
+        ldr x17, [x28, #NICB]
+        add x19, x17, x19, lsl #11
+        ret
+
+// txgo: the frame of x2 bytes at x19 (where `txbuf` said) goes out: its descriptor says so
+// (the length, QTAG 0x3f, SOP, EOP, and the card appends the CRC; it also pads what is
+// shorter than 60 bytes), and the count of frames put in moves on. Clobbers x16, x17.
+txgo:   movz x16, #GENET_HI, lsl #16
+        movk x16, #TDMA
+        ldr w17, [x16, #DMA_PROD_INDEX_T]
+        and w17, w17, #0xff
+        add w17, w17, w17, lsl #1
+        add x17, x16, x17, lsl #2        // its descriptor (the first 3 KiB of TDMA are those)
+        mov w16, #0x7fc0
+        orr w16, w16, w2, lsl #16
+        str w16, [x17]
+        and x16, x17, #-4096
+        ldr w17, [x16, #DMA_PROD_INDEX_T]
+        add w17, w17, #1
+        str w17, [x16, #DMA_PROD_INDEX_T]
+        // falls through
+
+// txkick: nothing to tell this card: `txgo` has.
+txkick: ret
