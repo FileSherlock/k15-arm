@@ -29,7 +29,8 @@
 // kept (`oohold`).
 //
 // Inside, across the calls (whose routines keep x19-x23 and no more, unless they say so):
-//   x21 = the segment's data, w22 = how many bytes of it (x86: esi, ecx)
+//   x21 = the segment's data, w22 = how many bytes of it (x86: esi, ecx); bit 32 of x22:
+//         the frame's FIN, until w22 changes (`cbz x22`: neither data nor a FIN)
 //   w23 = the TCP flags as they came (dl); from `.Lnew` on, x23 = the end of our answer
 //         in OB (edi)
 //   w19 = the frame's sequence number, until x19 is a handshake buffer (`hsbuf`, `hsnew`:
@@ -51,6 +52,9 @@
 .if P_ACK - P_SEQ != 4 || P_EV - P_MORE != 1 || C_SND - C_NXT != 4 || C_ACK - C_SND != 4
   .error "tcp.s reads and writes these in pairs"
 .endif
+.if OB & 0x3ffff || OB + OBMAX > CPUBSS
+  .error "tcp.s (.Lhb, .Lpwait) finds the answer's length in the low 18 bits of its end"
+.endif
 tcp_reset:
         adr x17, .Lreset
         b 1f
@@ -69,47 +73,19 @@ tcp:    mov x16, x30
         ldr w17, [x26, #MYIP]            // (no address yet, and until `dhcp` is here nobody
         cbz w17, ecout                   // to ask for one: nothing is ours)
 .endif
-        ldrh w0, [x25, #12]              // w0 = the frame's type, and behind it what ARP has
-        ldrh w1, [x25, #20]              // as its operation and IPv4 as its fragment's place
-        orr w0, w0, w1, lsl #16          // (`.Lip`)
-        li w1, 0x01000608
-        ldr w2, [x28, #RXLEN]            // ARP, and all of it (what lies behind a shorter frame
-        cmp w2, #42                      // is the frame before it): a request,
-        ccmp w0, w1, #0, hs
-        ldur w3, [x25, #38]              // and for our address, is answered. (Any other goes
-        ccmp w3, w17, #0, eq             // on to `.Lip`, where a frame of this type gets no
-        b.ne .Lip                        // further.)
-        bl txbuf                         // x19 = a frame for the answer
-        mov x0, x19
-        bl ethhdr
-        ldur x1, [x25, #12]              // the request's type and header up to the operation,
-        str x1, [x0]
-        mov w1, #0x0200                  // which is: reply. We are its sender (and two bytes
-        strh w1, [x0, #8]                // more, where the next come)
-        ldr x1, [x28, #MAC]
-        stur x1, [x0, #10]
-        str w3, [x0, #16]                // with the address that was asked for;
-        ldur q0, [x25, #22]              // the request's sender is its target (and six bytes
-        stur q0, [x0, #20]               // more, which are not sent)
-        mov w2, #42
-        bl txgo
-        b ecout
-
-.Lip:                                    // (w0 = type | fragment << 16, w2 = RXLEN)
-.ifdef OURIP6
-        and w1, w0, #0xffff              // (what is not IPv4 may be IPv6, where we have an
-        cmp w1, #8                       // address for that: `tcp6`, entered as we are, inside
-        b.ne tcp6                        // `ecin`)
-.endif
-        and w0, w0, #0xff3fffff          // IPv4, no options, not a fragment, TCP, to us, all of
+        ldrh w0, [x25, #12]              // w0 = the frame's type, and behind it what IPv4 has
+        ldrh w1, [x25, #20]              // as its fragment's place and ARP as its operation
+        orr w0, w0, w1, lsl #16
+        ldr w2, [x28, #RXLEN]
+        and w3, w0, #0xff3fffff          // IPv4, no options, not a fragment, TCP, to us, all of
         ldrb w1, [x25, #14]              // it in this frame, the TCP checksum right: nothing
         cmp w1, #0x45                    // else gets any further. (The IP header has a checksum
         ldrb w1, [x25, #23]              // of its own, but what we use of it is fixed here or
-        ccmp w1, #6, #0, eq              // goes into TCP's.)
-        ccmp w0, #8, #0, eq
+        ccmp w1, #6, #0, eq              // goes into TCP's.) (IPv4 first: nearly every frame
+        ccmp w3, #8, #0, eq              // is; else `.Larp`.)
         ldur w1, [x25, #30]
         ccmp w1, w17, #0, eq
-        b.ne ecout
+        b.ne .Larp
         ldrh w22, [x25, #16]
         rev16 w22, w22                   // IP's total length
         add w1, w22, #14
@@ -146,6 +122,7 @@ tcp:    mov x16, x30
         bl clock
         strh wzr, [x25, #P_MORE]         // (and P_EV)
         ldrb w23, [x25, #P_FL]
+        bfi x22, x23, #32, #1
         bl find                          // x24 = the connection's slot; or, if it has none:
         cset w8, cs                      // w8 = 1 and x24 = a slot for a new one (0: there
         b.cs .Lslot                      // is no room)
@@ -246,8 +223,7 @@ tcp:    mov x16, x30
         b.eq .Lmake
         tst w4, #HINT
         b.eq ecout
-        tbnz w23, #0, .Lrst
-        cbz w22, ecout
+        cbz x22, ecout
 .Lrst:  mov w3, w20                      // RST, where the client's ack says
 .Lrs1:  mov w4, #4
         mov w0, #0
@@ -256,8 +232,11 @@ tcp:    mov x16, x30
 .if C_PORT - C_IP != 4 || C_FLG - C_PORT != 2 || C_AGE - C_FLG != 1
   .error "tcp.s (.Lmake) writes a slot's first eight bytes in one"
 .endif
-.if C_KIV - C_SR != 16 || PSLOT - C_ACK != 8 || C_ST - C_ACK != 4
+.if C_KIV - C_SR != 16 || PSLOT - C_ACK != 8 || C_ST - C_ACK != 4 || C_AS - C_SR != 8
   .error "tcp.s (.Lmake) writes C_ACK with zeros up to PSLOT, and zeros from C_SR up to C_KIV"
+.endif
+.if C_LEN - C_HS != 2
+  .error "tcp.s (.Lrec) clears C_HS and C_LEN in one"
 .endif
 .if C_RTO - C_T0 != 4 || C_RTO + 4 > TSLOT
   .error "tcp.s (.Lwalk) writes C_T0 and C_RTO in one"
@@ -278,10 +257,9 @@ tcp:    mov x16, x30
         stp w19, w20, [x24, #C_NXT]      // C_NXT; C_SND
         stp w20, wzr, [x24, #C_ACK]      // and C_ACK: what it acknowledges (and zeros to PSLOT:
         tbz x20, #32, .Lest              // C_ST, on either port)
-        stp xzr, xzr, [x24, #C_SR]       // (a slot of the TLS table goes on, zeros up to C_KIV)
-        lsl w2, w2, #2                   // and its window shift (the top four bits of C_FL2)
-        and w2, w2, #0xf0
-        strb w2, [x24, #C_FL2]
+        and x2, x2, #0x3c                // (a slot of the TLS table goes on, zeros up to C_KIV
+        lsl x2, x2, #(C_FL2 - C_AS) * 8 + 2  // but for its window shift, the top four bits of
+        stp xzr, x2, [x24, #C_SR]        // C_FL2)
 
         // Whose segment it is. The client's begins within what we take at once (64 KB)
         // of what we expect next, before it or behind: early, late, or sent again. And
@@ -373,8 +351,8 @@ tcp:    mov x16, x30
         tbz w0, #0, .Lopen
         cbz w8, .Lquiet                  // Closed: nothing more is taken from the client. If it
         tbnz w8, #2, .Lresend            // lacks something (our FIN at least) and asks, by
-        tbnz w23, #0, .Lresend           // sending anything but a plain new ack, it gets that
-        cbnz w22, .Lresend               // again
+        cbnz x22, .Lresend               // sending anything but a plain new ack, it gets that
+                                         // again
 .Lquiet: tbnz w9, #0, .Ltx               // Nothing to say. But if a response is on its way, the
         b ecout                          // ack may have made room for more of it
 .if E_DUP != 4
@@ -386,14 +364,13 @@ tcp:    mov x16, x30
         // w8, says of what we sent what such an ack says from where we expect the client,
         // E_DUP: `.Ltx`. A client is further on for as long as a request of its waits to be
         // sent again: `.Lbusy`.)
-.Learly: tbnz w23, #0, .Lkeep
-        cbnz w22, .Lkeep
+.Learly: cbnz x22, .Lkeep
         and w0, w8, #4
         strb w0, [x25, #P_EV]
         b .Lack
 .Lkeep: adr x30, .Lack
 .Lhold: mov x1, x21                      // (what is left of the segment is kept: `oohold`)
-        mov x2, x22
+        mov w2, w22
         b oohold
 .Lopen: negs w0, w7                      // how many of this segment's bytes we already have
         b.mi .Learly
@@ -409,10 +386,9 @@ tcp:    mov x16, x30
         // its way, `.Ltx` sees to it; if not, `.Llres`.
 .Lresend:
         tbz w9, #0, .Llres
-        mov w1, #E_DUP                   // (w23: port 80, which has more in it by now, went
-        tbnz w23, #0, 1f                 // the other way)
-        cbz w22, .Ltxs
-1:      mov w1, #E_RTO | E_ACK
+        mov w1, #E_DUP                   // (x22 as it came: port 80, whose w22 has changed by
+        cbz x22, .Ltxs                   // now, went the other way)
+        mov w1, #E_RTO | E_ACK
         b .Ltxs                          // (P_EV, which said nothing so far)
 .Ltrim: add x21, x21, x0                 // drop what we have, the rest is new
         sub w22, w22, w0
@@ -433,13 +409,11 @@ tcp:    mov x16, x30
         ldrh w4, [x24, #C_LEN]
         cbnz w4, .Lpart
         ldr w0, [x24, #C_ST]
-        cmp w0, #0
-        ccmp w22, #5, #0, ne
-        b.lo .Lcoll
+        cbz w0, .Lcoll
         mov x1, x21
-        bl .Llen                         // w3 = the record's length
-        cmp w3, w22
-        b.hi .Lcoll
+        bl .Llen                         // w3 = the record's length: five at least, so that
+        cmp w3, w22                      // fewer bytes than its header go to `.Lcoll` too,
+        b.hi .Lcoll                      // whatever lies behind them
         bl record                        // (x1: w3 bytes with its header; cs: it can't be yet;
         b.cs .Lbusy                      // keeps w3)
         add x21, x21, x3
@@ -492,8 +466,8 @@ tcp:    mov x16, x30
         b .Lwalk
 .Lrec:  bl record                        // any other is looked at like those that come in one
         b.cs .Lbusyc                     // piece (x1: w3 bytes)
-        strh wzr, [x24, #C_HS]           // (and the buffer can go to another)
-        b .Ldone0
+        stur wzr, [x24, #C_HS]           // (and the buffer can go to another: C_HS and C_LEN)
+        b .Lwalk
 // .Llen: w3 = the length that the header of the record at x1 gives it; hs if w4 is five at
 // least (where w4 = so many bytes of the record are there: its header is).
 // .Llenb: the same of the record in handshake buffer x19: x1 = where that is.
@@ -524,8 +498,7 @@ tcp:    mov x16, x30
         strb w1, [x25, #P_FL]
         ret
 
-.Linord: cbnz w22, .Lnew
-        tbnz w23, #0, .Lnew
+.Linord: cbnz x22, .Lnew
         tbnz w8, #2, .Lresend            // (no data: an ack. The same ack twice with something
         ldrb w0, [x25, #P_MORE]          // outstanding: a segment of ours is missing)
         cbz w0, .Lquiet
@@ -556,7 +529,7 @@ tcp:    mov x16, x30
         strb w5, [x25, #P_FL]
         b .Lmore
 .Lpbusy: sub x21, x21, #1                // (the line's end comes again, with the rest: as the
-        mov w3, #1                       // end of an empty line)
+        eor w3, w3, #0x80                // end of an empty line)
         b .Lhs
         // Port 80. A request ends with an empty line (the top bit of C_FLG: the last line
         // has just ended; CRs don't count either way) and gets the response, while nothing
@@ -566,42 +539,44 @@ tcp:    mov x16, x30
         ldp w0, w1, [x24, #C_SND]        // C_SND, C_ACK
         cmp w0, w1
         b.ne .Lpwait
-        ldrb w3, [x24, #C_FLG]
-        lsr w3, w3, #7                   // w3 = 1: the last line has just ended
-.Lhb:   ldrb w0, [x21], #1
+        ldrb w3, [x24, #C_FLG]           // w3 = C_FLG, whose bit 7 is 1: the last line has
+.Lhb:   ldrb w0, [x21], #1               // just ended
         cmp w0, #13
         b.eq .Lhn
         cmp w0, #10
         b.ne .Lh0
-        eor w3, w3, #1                   // a line's end: of an empty one, if the last has just
-        cbnz w3, .Lhn                    // ended
-        add x0, x28, #OB
-        sub x0, x23, x0                  // so much of an answer is there
+        eor w3, w3, #0x80                // a line's end: of an empty one, if the last has just
+        tbnz w3, #7, .Lhn                // ended
 .if P80_LEN <= 4096
-        cmp x0, #4096 - P80_LEN
+        ubfx x0, x23, #0, #18            // so much of an answer is there (OB is 2^18 past x28,
+        cmp x0, #4096 - P80_LEN          // which is 2 MiB-aligned; the answer is short)
         b.hi .Lpbusy
 .else
-        cbnz x0, .Lpbusy
+        add x0, x28, #OB
+        cmp x23, x0
+        b.ne .Lpbusy
 .endif
         mov x0, x23
         bl respond                       // (at x0, which moves on; keeps w3)
         mov x23, x0
-.Lh0:   mov w3, #0
+.Lh0:   and w3, w3, #0x7f
 .Lhn:   subs w22, w22, #1
         b.ne .Lhb
-.Lhs:   ldrb w0, [x24, #C_FLG]
-        bfi w0, w3, #7, #1
-        strb w0, [x24, #C_FLG]
+.Lhs:   strb w3, [x24, #C_FLG]
         cbz w22, .Lreply                 // (all of it looked at; or the rest waits: `.Lpbusy`)
 .Lpwait: ldr w0, [x24, #C_NXT]
         sub w0, w0, w22
         stur w0, [x25, #P_SEQ]           // (where what is kept of the segment begins:
         bl .Lhold                        // `oohold`, with its FIN if it has one)
         bl .Lback                        // (w0 = C_NXT: the same)
-        add x1, x28, #OB                 // If there is no answer, and the segment began before
-        cmp x23, x1                      // what is kept of it (it was not all new to us), and
-        ccmp w19, w0, #4, eq             // its ack is the one we had: the client lacks
-        ldr w1, [x24, #C_ACK]            // something
+.if P80_LEN < 0x40000
+        tst x23, #0x3ffff                // If there is no answer (as `.Lhb` sees it: one, or a
+.else                                    // few short ones, is less than 2^18 bytes), and the
+        add x1, x28, #OB                 // segment began before what is kept of it (it was not
+        cmp x23, x1                      // all new to us), and its ack is the one we had: the
+.endif                                   // client lacks something
+        ccmp w19, w0, #4, eq
+        ldr w1, [x24, #C_ACK]
         ccmp w20, w1, #0, ne
         b.eq .Lresend
 .Lout:  bl sm
@@ -684,9 +659,7 @@ tcp:    mov x16, x30
         lsr w5, w5, #16                  // less than 64 KB may be: as many segments more as
         ldrb w8, [x24, #C_FL2]           // were acknowledged (twice as many each round trip);
         cbnz w5, .Lai
-        tbnz w8, #3, .Lai                // (F_CA)
-        udiv w0, w3, w2
-        b .Lgrow
+        tbz w8, #3, .Lss                 // (F_CA)
 .Lai:   sub w0, w4, w3                   // after that, one more for every 16 KiB acknowledged;
         eor w0, w0, w4                   // and above 64 KB, for every 64 KiB (a segment or a
         lsr w0, w0, #14                  // few more each round trip: where that is one too
@@ -694,6 +667,8 @@ tcp:    mov x16, x30
         lsr w0, w0, #2                   // trip to make good)
 1:      cbz w0, .Lpump
         mov w0, #1
+        b .Lgrow
+.Lss:   udiv w0, w3, w2
 .Lgrow: add w0, w0, w7
         cmp w0, #255                     // (255 at most: all ones, of which a byte is stored)
         csinv w0, w0, wzr, lo
@@ -845,19 +820,18 @@ tcp:    mov x16, x30
         sub w5, w5, #1
 .endif
         udiv w3, w5, w6
-        msub w21, w3, w6, w2             // w21 = minus how much of the first one the client has
+        msub w5, w3, w6, w2              // w5 = minus how much of the first one the client has:
+        sub x1, x0, w5, sxtw             // x1 = where what it lacks begins
 .if P80_LEN
         li w5, OBMAX / P80_LEN           // (as many as there is room for: OBMAX bytes at OB)
         cmp w3, w5
         csel w3, w3, w5, lo
 .endif
         cbz w3, .Lnone
-.Lagain: bl respond                      // (to x0, which moves on; keeps w3 and w4)
+.Lagain: bl respond                      // (to x0, which moves on; keeps x1, w3 and w4)
         subs w3, w3, #1
         b.ne .Lagain
-.Lnone: add x1, x28, #OB
-        sub x1, x1, w21, sxtw
-        subs x2, x0, x1
+.Lnone: subs x2, x0, x1
         b.lo ecout
 .Lnon1: tbnz w4, #0, 1f                  // (x2 bytes at x1. After our FIN: that again too)
         cbz x2, ecout
@@ -866,3 +840,35 @@ tcp:    mov x16, x30
 .Lreset: ldr w3, [x24, #C_SND]           // we can't go on with this connection: forget it and
         str wzr, [x24, #C_IP]            // say so (`tcp_seg` takes nothing from the slot)
         b .Lrs1
+
+        // An ARP request for our address (all of it: what lies behind a shorter frame is the
+        // frame before it) is answered; anything else that is not IPv4 for us gets nothing.
+        // (w0 = type | operation << 16, w2 = RXLEN, w17 = our address)
+.Larp:  li w1, 0x01000608
+        cmp w2, #42
+        ccmp w0, w1, #0, hs
+        ldur w3, [x25, #38]
+        ccmp w3, w17, #0, eq
+.ifdef OURIP6
+        b.eq 1f
+        and w1, w0, #0xffff              // (what is neither may be IPv6, where we have an
+        cmp w1, #8                       // address for that: `tcp6`, entered as we are, inside
+        b.ne tcp6                        // `ecin`)
+        b ecout
+1:
+.else
+        b.ne ecout
+.endif
+        bl txbuf                         // x19 = a frame for the answer
+        mov x0, x19
+        bl ethhdr
+        ldur x1, [x25, #12]              // the request's type and header up to the operation,
+        ldur x4, [x0, #-8]               // which is: reply; we are its sender (our address as
+        movk x4, #0x0200                 // `ethhdr` has just put it in front of x0)
+        stp x1, x4, [x0]
+        str w3, [x0, #16]                // with the address that was asked for;
+        ldur q0, [x25, #22]              // the request's sender is its target (and six bytes
+        stur q0, [x0, #20]               // more, which are not sent)
+        mov w2, #42
+        bl txgo
+        b ecout
