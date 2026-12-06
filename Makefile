@@ -131,7 +131,12 @@ test:
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www
 	python3 test/unit.py build-test $(ARGS)
 
+# Instructions the hot routines take (test/bench.py: QEMU counts them), in the image `make test` makes.
+bench:
+	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www
+	python3 -B test/bench.py build-test
+
 clean:
 	rm -rf build*
 
-.PHONY: all sizes dis test clean FORCE
+.PHONY: all sizes dis test bench clean FORCE
