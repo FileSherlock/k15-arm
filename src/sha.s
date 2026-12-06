@@ -85,19 +85,18 @@ hpad:   ldp q0, q1, [x19]
 
 // shaend: the state at SH takes in the end of a message of x3 bytes: its last x3 mod 64
 // bytes, at x1, with the padding (0x80, zeros, the length in bits), made in PADB (which is
-// 8 bytes past a multiple of 64: the zeros end where the address's low six bits do).
+// 8 bytes past a multiple of 64: the zeros end where the address's low six bits do, and
+// the 64 bytes from the 0x80 on reach them; PADB has 128).
 // Clobbers x0-x17, v0-v3.
 shaend: mov x17, x30
         add x0, x28, #PADB
-        movi v0.16b, #0
-        stp q0, q0, [x0]
-        stp q0, q0, [x0, #32]
-        stp q0, q0, [x0, #64]
-        stp q0, q0, [x0, #96]
         and x2, x3, #63
         bl copy
         mov w4, #0x80
-        strb w4, [x0]
+        fmov s1, w4                      // 0x80 and fifteen zeros,
+        movi v0.16b, #0
+        stp q1, q0, [x0]
+        stp q0, q0, [x0, #32]            // and 32 zeros more
         add x0, x0, #64                  // (the first multiple of 64 behind the 0x80)
         and x0, x0, #~63
         lsl x3, x3, #3
@@ -110,124 +109,77 @@ shaend: mov x17, x30
         // falls through
 
 // shablk: the state at SH takes in the x2 blocks of 64 bytes at x1 (x1 moves on; x2 may be
-// 0). Clobbers x2, x4-x16, v0-v3, WK and the 256 bytes below the stack pointer; x0, x3, x17
-// and up are left alone.
-// The message schedule first, four words at a time: W on the stack, W + K at WK. Then the
-// rounds, two at a time. The state's words lie in pairs, the second of a pair first:
-// b a | d c | f e | h g, so that c and d are one register and g and h another (the upper
-// half the first), and so is the state where it is kept. a-h: w4, w5, x7, x7, w8, w9, x11,
-// x11; after two rounds, (c, d) = (a, b) and (g, h) = (e, f) are one `orr` each.
+// 0). Clobbers x2, x4-x16, v0-v3; x0, x3, x17 and up are left alone.
+// The state's words lie in pairs, the second of a pair first: b a | d c | f e | h g, so
+// that c and d are one register and g and h another (the upper half the younger: d = c,
+// c = b is one `extr`), and so is the state where it is kept. a-h: w4, w5, x7, x7, w8, w9,
+// x11, x11. The 64 words of the message schedule go below a stack pointer that climbs
+// through them (which is never used meanwhile, nor aligned: SCTLR_EL2.SA = 0).
 shablk: cbz x2, 9f
-        sub sp, sp, #256
-1:      add x12, x28, #KT
-        add x13, x28, #WK
-        mov x14, sp
-2:      ld1 {v0.16b, v1.16b}, [x1], #32  // W[0..15]: the block's words (big-endian)
-        rev32 v0.16b, v0.16b
-        rev32 v1.16b, v1.16b
-        st1 {v0.4s, v1.4s}, [x14], #32
-        ld1 {v2.4s, v3.4s}, [x12], #32
-        add v2.4s, v2.4s, v0.4s
-        add v3.4s, v3.4s, v1.4s
-        st1 {v2.4s, v3.4s}, [x13], #32
-        tbz x13, #6, 2b                  // (WK + 64 is where bit 6 turns 1)
-3:      ldur q0, [x14, #-64]              // W[j..j+3] for j = 16, 20, .. 60: W[j-16] +
-        ldur q1, [x14, #-60]             // s0(W[j-15]) + W[j-7] + s1(W[j-2])
-        ldur q2, [x14, #-28]
-        add v0.4s, v0.4s, v2.4s
-        ushr v2.4s, v1.4s, #7
-        sli v2.4s, v1.4s, #25
-        ushr v3.4s, v1.4s, #18
-        sli v3.4s, v1.4s, #14
-        eor v2.16b, v2.16b, v3.16b
-        ushr v3.4s, v1.4s, #3
-        eor v2.16b, v2.16b, v3.16b
-        add v0.4s, v0.4s, v2.4s
-        ldur d1, [x14, #-8]              // (s1 of the two words before: of W[j-2], W[j-1],
-        ushr v2.2s, v1.2s, #17           // then of the new W[j], W[j+1])
-        sli v2.2s, v1.2s, #15
-        ushr v3.2s, v1.2s, #19
-        sli v3.2s, v1.2s, #13
-        eor v2.8b, v2.8b, v3.8b
-        ushr v3.2s, v1.2s, #10
-        eor v2.8b, v2.8b, v3.8b
-        add v0.4s, v0.4s, v2.4s
-        ushr v2.2s, v0.2s, #17
-        sli v2.2s, v0.2s, #15
-        ushr v3.2s, v0.2s, #19
-        sli v3.2s, v0.2s, #13
-        eor v2.8b, v2.8b, v3.8b
-        ushr v3.2s, v0.2s, #10
-        eor v2.8b, v2.8b, v3.8b
-        ext v2.16b, v2.16b, v2.16b, #8
-        add v0.4s, v0.4s, v2.4s
-        str q0, [x14], #16
-        ldr q1, [x12], #16
-        add v1.4s, v1.4s, v0.4s
-        str q1, [x13], #16
-        tbnz x13, #8, 3b                 // (WK is where bit 8 of the address is 1)
-        ldp w5, w4, [x28, #SH]
+1:      ldp w5, w4, [x28, #SH]
         ldr x7, [x28, #SH + 8]
         ldp w9, w8, [x28, #SH + 16]
         ldr x11, [x28, #SH + 24]
-        eor x16, x5, x7, lsr #32         // b ^ c (`maj`)
-        fmov d3, x2
-        add x2, x28, #WK
-5:      ldp w12, w13, [x2], #8           // W + K of two rounds
-        add w12, w12, w11                // + h
-        add x13, x13, x11, lsr #32       // (+ g: the second round's h)
-        ror w14, w8, #6
-        eor w14, w14, w8, ror #11
-        eor w14, w14, w8, ror #25
-        add w12, w12, w14                // + S1(e)
-        eor x14, x9, x11, lsr #32
-        and w14, w14, w8
-        eor x14, x14, x11, lsr #32
-        add w12, w12, w14                // + ch(e, f, g): t1
-        orr x11, x9, x8, lsl #32         // (g, h) two rounds on: (e, f)
-        add w9, w7, w12                  // e' = d + t1 (in f's place: f is in x11 now)
-        ror w14, w4, #2
-        eor w14, w14, w4, ror #13
-        eor w14, w14, w4, ror #22
-        add w12, w12, w14                // + S0(a)
-        eor w15, w4, w5                  // a ^ b (the next round's b ^ c)
-        and w16, w16, w15
-        eor w16, w16, w5                 // maj(a, b, c) = ((a ^ b) & (b ^ c)) ^ b
-        add w6, w12, w16                 // a' = t1 + S0(a) + maj
-        ror w14, w9, #6                  // The second round: a' a b c e' e f g.
-        eor w14, w14, w9, ror #11
-        eor w14, w14, w9, ror #25
-        add w13, w13, w14
-        eor w14, w8, w11
-        and w14, w14, w9
-        eor w14, w14, w11
-        add w13, w13, w14
-        add x8, x13, x7, lsr #32         // e'' = c + t1 (its low half)
-        ror w14, w6, #2
-        eor w14, w14, w6, ror #13
-        eor w14, w14, w6, ror #22
-        add w13, w13, w14
-        eor w16, w6, w4
-        and w15, w15, w16
-        eor w15, w15, w4
-        orr x7, x5, x4, lsl #32          // (c, d) two rounds on: (a, b)
-        add w4, w13, w15                 // a''
-        mov w5, w6
-        tbnz x2, #8, 5b
-        fmov x2, d3
-        stp w5, w4, [sp]                 // (where W was) the eight words, which the state
-        str x7, [sp, #8]                 // takes in
-        stp w9, w8, [sp, #16]
-        str x11, [sp, #24]
-        ldp q0, q1, [sp]
+        add x16, x28, #KT                // (256-aligned: its low byte is 4 x the round)
+        sub sp, sp, #256
+2:      tst w16, #0xc0
+        b.ne 3f
+        ldr w12, [x1], #4                // the first sixteen words are the block's
+        rev w12, w12
+        b 4f
+3:      ldp w13, w14, [sp, #-64]         // w[i-16], w[i-15]
+        ror w12, w14, #7
+        eor w12, w12, w14, ror #18
+        eor w12, w12, w14, lsr #3
+        add w13, w13, w12                // + s0(w[i-15])
+        ldur w14, [sp, #-8]
+        ror w12, w14, #17
+        eor w12, w12, w14, ror #19
+        eor w12, w12, w14, lsr #10
+        add w13, w13, w12                // + s1(w[i-2])
+        ldur w12, [sp, #-28]
+        add w12, w12, w13                // + w[i-7]
+4:      str w12, [sp], #4
+        ldr w13, [x16], #4
+        add w12, w12, w13
+        add w12, w12, w11                // h + k + w
+        ror w13, w8, #6
+        eor w13, w13, w8, ror #11
+        eor w13, w13, w8, ror #25
+        add w12, w12, w13                // + S1(e)
+        eor x13, x9, x11, lsr #32
+        and w13, w13, w8
+        eor x13, x13, x11, lsr #32
+        add w12, w12, w13                // + ch(e, f, g): t1
+        ror w13, w4, #2
+        eor w13, w13, w4, ror #13
+        eor w13, w13, w4, ror #22        // S0(a)
+        eor w14, w4, w5
+        eor x15, x5, x7, lsr #32
+        and w14, w14, w15
+        eor w14, w14, w5                 // maj(a, b, c) = ((a ^ b) & (b ^ c)) ^ b
+        add w13, w13, w14                // t2
+        extr x11, x9, x11, #32           // h = g, g = f
+        mov w9, w8
+        add w8, w7, w12                  // e = d + t1
+        extr x7, x5, x7, #32             // d = c, c = b
+        mov w5, w4
+        add w4, w12, w13                 // a = t1 + t2
+        tst w16, #0xff
+        b.ne 2b
+        str x11, [sp, #-8]!              // (the stack pointer is where it was: below it, the
+        stp w9, w8, [sp, #-8]!           // eight words as the state has them)
+        str x7, [sp, #-8]!
+        stp w5, w4, [sp, #-8]!
+        ld1 {v0.4s, v1.4s}, [sp], #32
         ldp q2, q3, [x28, #SH]
         add v0.4s, v0.4s, v2.4s
         add v1.4s, v1.4s, v3.4s
         stp q0, q1, [x28, #SH]
         subs x2, x2, #1
         b.ne 1b
-        add sp, sp, #256
 9:      ret
+
 // copy: x2 bytes from x1 to x0 (x2 may be 0). Both move on, x2 = 0; clobbers x16. Eight
 // bytes at a time, then single ones: where x0 is 1 to 7 above x1, not as a byte at a time.
 copy:   subs x2, x2, #8

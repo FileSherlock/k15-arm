@@ -22,9 +22,9 @@ open:   mov w4, #0
 // seal: a TLS 1.3 record at x0 for the x2 bytes at x1 and, behind them inside it, the byte
 // w4 (16-31: TLS has 20-23) that says what they are, under AES-128-GCM; key | iv at x19
 // (the key's 16 bytes, 16 more, and 12), number w3. Returns x0 = the record's end.
-// `seal` and `open`: x1-x4 (w4 = 0 after `open`) are kept; clobbers x5-x17, v0-v15, GX, GT
-// and the flags (which say nothing after `seal`). Up to 16 bytes behind the x2 at x1 are
-// read (and not used). What is at x1 and what is written at x0 must not overlap.
+// `seal` and `open`: x1-x4 (w4 = 0 after `open`) are kept; clobbers x5-x17, v0-v7, v12-v15,
+// GX, GT and the flags (which say nothing after `seal`). Up to 16 bytes behind the x2 at x1
+// are read (and not used). What is at x1 and what is written at x0 must not overlap.
 // A block at a time: the source's 16 bytes go to their place in the record, where the type
 // byte and zeros are put behind the last of them, and come back as the block they make.
 seal:   mov x17, x30
@@ -156,7 +156,7 @@ aess:   tbl v1.16b, {v16.16b, v17.16b, v18.16b, v19.16b}, v0.16b   // SubBytes: 
 // gh1: the hash v13 takes in the block v1: v13 = (v13 ^ v1) H in GF(2^128), where v13 has
 // (before and after) its bits reversed in each byte, and v1 does not.
 // GT = H x^8k for k = 0..15 (`seal`); v15 = 0x86 in its first byte and 0 in the next seven.
-// Clobbers x10, x12, v1-v11, v14, GX.
+// Clobbers x10, x12, v1-v7, v14, GX.
 // With bit i for x^i, the block is the sum of its bytes b_k x^8k, and its product the sum
 // of the b_k (H x^8k), byte times 16 bytes: the products with the even bytes of H x^8k lie
 // where they belong, those with its odd bytes a byte lower. These are summed apart and
@@ -169,22 +169,14 @@ gh1:    rbit v1.16b, v1.16b
         add x12, x28, #GT
         movi v13.16b, #0
         movi v14.16b, #0
-1:      ld4r {v4.16b-v7.16b}, [x10], #4  // four bytes of the block, each in all 16 places,
-        ld1 {v8.16b-v11.16b}, [x12], #64 // and H x^8k for theirs
-        pmull v2.8h, v4.8b, v8.8b
-        pmull2 v3.8h, v4.16b, v8.16b
+1:      ld2r {v4.16b, v5.16b}, [x10], #2 // two bytes of the block, each in all 16 places,
+        ld1 {v6.16b, v7.16b}, [x12], #32 // and H x^8k for theirs
+        pmull v2.8h, v4.8b, v6.8b
+        pmull2 v3.8h, v4.16b, v6.16b
         eor v13.16b, v13.16b, v2.16b
         eor v14.16b, v14.16b, v3.16b
-        pmull v2.8h, v5.8b, v9.8b
-        pmull2 v3.8h, v5.16b, v9.16b
-        eor v13.16b, v13.16b, v2.16b
-        eor v14.16b, v14.16b, v3.16b
-        pmull v2.8h, v6.8b, v10.8b
-        pmull2 v3.8h, v6.16b, v10.16b
-        eor v13.16b, v13.16b, v2.16b
-        eor v14.16b, v14.16b, v3.16b
-        pmull v2.8h, v7.8b, v11.8b
-        pmull2 v3.8h, v7.16b, v11.16b
+        pmull v2.8h, v5.8b, v7.8b
+        pmull2 v3.8h, v5.16b, v7.16b
         eor v13.16b, v13.16b, v2.16b
         eor v14.16b, v14.16b, v3.16b
         tbnz x12, #8, 1b                 // (GT is where bit 8 of the address is 1)

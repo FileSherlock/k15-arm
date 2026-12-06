@@ -135,7 +135,6 @@
 .equ GX,       0x0550           // 16B:  GHASH: the block being multiplied (`gh1`)
 .equ RK,       0x0650           // 176B: 11 AES-128 round keys (they end where bit 8 turns 1: `aesr`)
 .equ GT,       0x0700           // 256B: GHASH: H x^8k for k = 0..15 (bit 8 of the address is 1 in it: `gh1`)
-.equ WK,       GT               // 256B: SHA-256: W + K for a block (`shablk`, never while `seal` needs GT)
 .equ REGS,     0x0800           // 512B: curve VM 16 x 32B registers (V_...: tools/ecgen.py)
 .equ R_X,      REGS + 6 * 32    // 32B:  the shared secret after `xdh`; r after `sign`
 .equ R_Y,      REGS + 7 * 32    // 32B:  s after `sign`
