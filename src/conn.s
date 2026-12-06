@@ -1,4 +1,4 @@
-// conn.s: `find`, `hold`, `own`, `prf`, `ckx` — the tables of connections, the keyed hash
+// conn.s: `find`, `hold`, `own`, `ckx` (and `prf`) — the tables of connections, the keyed hash
 // that places them, and the SYN cookie (port of ../k15/src/conn.asm; IPv4 only: no `prf6`).
 //
 // In this file: x24 = a slot, x25 = FR. Nothing here touches x0-x3 (`prf` reads x1).
@@ -30,8 +30,10 @@
 // makes 255: the next packet of its own, a unit on, would leave C_AGE as it is, and it is by
 // changing C_AGE that its processor says "in use": `hold`.)
 find:   mov x17, x30
-        ldur q0, [x25, #22]
-        bl prf_fr
+        ldur q0, [x25, #22]              // (`prf`, of the frame in hand)
+        mov v0.s[0], wzr
+        add x9, x28, #HKS
+        bl aesr
         str q0, [x28, #HKO]
         ldrb w4, [x25, #P_PORTS + 2]     // (our port: 0x0050 or 0x01bb)
         ldp x10, x11, [x28, #PT]         // the table for port 80: where, how many buckets,
@@ -40,8 +42,12 @@ find:   mov x17, x30
         ldp x10, x11, [x28, #TT]         // or the one for TLS
         mov w5, #TSLOT * BUCKET
 1:      fmov x12, d0                     // the hash's first two words
+        ldur w6, [x25, #P_IP]            // x6 = the client's address and port, as a slot
+        ldrh w7, [x25, #P_PORTS]         // has them (`own`), << 16
+        lsl x6, x6, #16
+        orr x6, x6, x7, lsl #48
         ldrb w8, [x28, #NOW]
-        add w8, w8, #2
+        adds w8, w8, #2                  // (cc, as below: for a slot that is the one sought)
         mov w14, #254 - IDLE             // w14 = the best rank so far,
         mov x13, #0                      // x13 = the slot that has it
         mov w15, #2 * BUCKET             // w15 = slots to look at
@@ -49,8 +55,9 @@ find:   mov x17, x30
         umulh x24, x12, x11              // first word, then of the second (each time with the
         madd x24, x24, x5, x10           // other below it, as a fraction)
         mov w16, #0                      // w16 = - free ones seen in it
-3:      bl own                           // x9 = its first eight bytes
-        b.eq 9f                          // found (cc)
+3:      ldr x9, [x24]                    // x9 = its first eight bytes (`own`)
+        eor x7, x6, x9, lsl #16          // (not its flags, nor C_AGE)
+        cbz x7, 9f                       // found (cc)
         sub x4, x9, x8, lsl #56
         lsr x4, x4, #56                  // its rank if it is in use (the top byte: C_AGE's),
         cbnz w9, 4f
@@ -63,7 +70,7 @@ find:   mov x17, x30
         str x9, [x28, #CLAIMQ]
 5:      add x24, x24, x5, lsr #4         // (the next slot: a 16th of a bucket on)
         sub w15, w15, #1
-        tst w15, #BUCKET - 1
+        tst w15, #BUCKET - 1             // (and cc)
         b.ne 3b
         cbnz w15, 2b                     // then the second bucket
         subs x24, x13, #0                // (cs; eq: no slot)
@@ -98,12 +105,14 @@ own:    ldr x9, [x24]
 // eleven round keys that are simply random, made at boot (HKS; they never leave this
 // machine, and of the hash a client sees no more than the cookie). Its four words pick the
 // two buckets (0, 1), make the cookie (2: W) and place a segment kept for later and a SYN
-// of late (3). Keeps all but x9 and v1-v7 (x1 too).
-// prf_fr: the same of the 16 bytes in v0, the first four of which count as zero.
+// of late (3). Keeps all but x9 and v1-v7 (x1 too). (`find` does the same inside; this
+// one is for the tests.)
+.if TEST
 prf:    ldur q0, [x1, #22]               // (four bytes of the IP header that do not count)
-prf_fr: mov v0.s[0], wzr
+        mov v0.s[0], wzr
         add x9, x28, #HKS
         b aesr
+.endif
 
 // ckx: w4 = 0 (and eq) if the packet in FR is the first after a SYN-ACK of ours: its ack
 // is the cookie for its sequence number (see `tcp`, where a SYN is answered). Bits HINT of

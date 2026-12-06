@@ -367,12 +367,20 @@ tpatch: sub x1, x1, x0
 //   +8 x2 (a dword) and +12 RXLEN at the last `msums`
 //   +16 x24 at the last `mtx` or `mrst`   +24 calls of `mtrash` (a qword)
 // msm (for `sm`), mtx (`tcp_tx`), mrst (`tcp_reset`: the slot is free after it), msums
-// (`tcp_sums`), mtrash (`geom`).
-msm:    str x30, [sp, #-16]!
-        bl mtrash
-        ldr x30, [sp], #16
-        ldrb w0, [x28, #DBG]
-        cmp w0, #1
+// (`tcp_sums`), mgeom (`geom`). (msm and mgeom keep what the real ones keep, and count as
+// `mtrash`: msm all but x16, x17; mgeom all but x8-x11, x13-x17, and w13 = TXEND.)
+msm:    ldrb w16, [x28, #DBG]
+        cmp w16, #1
+        b 1f
+mgeom:  .irp n, 8, 9, 10, 11, 14, 15
+        mov x\n, #0x5555555555555555
+        .endr
+        ldr w13, [x28, #TXEND]
+1:      ldr x17, [x28, #DBG + 24]
+        add x17, x17, #1
+        str x17, [x28, #DBG + 24]
+        mov x16, #0x5555555555555555
+        mov x17, x16
         ret
 mtx:    add x0, x28, #DBG
         ldrb w1, [x0, #1]

@@ -49,6 +49,47 @@ for _ in range(3):
     counted("seal 32", "seal", big, r.data(os.urandom(32) + bytes(16)), 32, 1, 23, s={19: kiv})
     counted("open 32", "open", big, r.data(os.urandom(48)), 32, 1, s={19: kiv})
 # -- net: (more of net's entries here)
+import struct
+U.poke(r, U.bss("MAC"), os.urandom(6))
+fa = r.space(2048 * 4)
+def sent_to(): U.poke(r, U.TXV, struct.pack("<Q", fa))     # (test/drv.s: where `txbuf` puts frames)
+for n in (0, 1440):                                           # a bare ack; a full segment
+    for _ in range(3):
+        U.frame_came(r)
+        sent_to()
+        counted("tcp_seg %d" % n if n else "tcp_seg (ack)", "tcp_seg", 1, r.data(os.urandom(n + 8)), n, 2, 0x10)
+sb, tab = U.site()
+a = max(range(len(tab)), key=lambda k: tab[k][1])            # the longest response, in segments of 1440
+assert tab[a][1] > 3 * 1440
+for k in range(3):
+    sl = r.data(U.slot(FLG=3 << 2, AS=a, RS=0, SND=0, FL2=0, SR=0))
+    r.call("geom", s={24: sl})
+    sent_to()
+    counted("sendseg 1440", "sendseg", 0, 0, 0, 0, 1440 * k, s={24: sl})
+U.table_setup(r)
+U.poke(r, U.bss("HKS"), os.urandom(176))
+for k in range(3):                                            # a new client: every slot of its two buckets
+    U.poke(r, U.bss("FR_OFF"), U.tcp_frame(os.urandom(4), 1000 + k))
+    counted("find (new)", "find")
+env = U.table_env()
+hks = os.urandom(176)
+U.poke(r, U.bss("HKS"), hks)
+c = U.Conns(env, hks, env["TT+8"], env["PT+8"])
+for k in range(3):                                            # a known one: in the last slot of its bucket
+    fr = U.tcp_frame(os.urandom(4), 2000 + k)
+    h, found, at, q = c.find(fr)
+    U.poke(r, at, fr[26:30] + fr[34:36])
+    U.poke(r, U.bss("FR_OFF"), fr)
+    counted("find", "find")
+for k in range(3): counted("tidle", "tidle")                 # a tick's look at the SYNs of late: none
+U.poke(r, U.bss("TNOW"), struct.pack("<I", 1000))
+U.poke(r, U.bss("TQH"), struct.pack("<II", 0, 1))            # one connection waits, and is not due yet
+ent = bytearray(os.urandom(64))
+ent[U.sym("T_TIME"):U.sym("T_TIME") + 4], ent[U.sym("T_RTO")], ent[U.sym("T_TRY")] = struct.pack("<I", 1000), 255, 0
+U.poke(r, env["TQB"], bytes(ent))
+for k in range(3): counted("tqrun (back)", "tqrun")          # (to the back of the queue)
+sl = r.data(U.slot(FL2=0))
+for k in range(3): counted("tarm", "tarm", s={24: sl})
 # -- boot: (more of boot's entries here)
 # virtio.s's nicrx (frames of 60 and 1514 bytes), txbuf, txgo, txkick, on queues that are only
 # memory (their used rings say NO_NOTIFY: the device is never told; N = 256).

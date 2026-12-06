@@ -1985,7 +1985,8 @@ class Tm:
         q[e:e + 64] = self.m["fr"][1][:64]
         q[e + sym("T_TIME"):e + sym("T_TIME") + 4] = self.get("TNOW").to_bytes(4, "little")
         q[e + sym("T_ACK"):e + sym("T_ACK") + 4] = s[sym("C_ACK"):sym("C_ACK") + 4]
-        q[e + sym("T_TRY")], q[e + sym("T_RTO")] = self.get("TQTRY", n=1), s[sym("C_RTO")]
+        q[e + sym("T_TRY"):e + sym("T_TRY") + 8] = (self.get("TQTRY", n=1) | sym("E_RTO") << 56).to_bytes(8, "little")
+        q[e + sym("T_RTO")] = s[sym("C_RTO")]    # (and behind T_TRY: no flags, P_WIN = 0, P_MORE = 0, P_EV = E_RTO)
         self.set("TQT", qt + 1)
         s[sym("C_FL2")] |= sym("F_ARMED")
     def tnote(self):
@@ -2009,9 +2010,8 @@ class Tm:
             self.set("TQT", qt + 1)      # not yet: to the back
             q[self.entry(qt):self.entry(qt) + 64] = ent
             return self.did("back")
-        fr[:64] = ent                    # due: P_ADV = 0, P_WIN = 0, P_MORE = 0, P_EV = E_RTO (and the
-        fr[0:4] = bytes(4)               # bytes between and behind them in that qword: 0)
-        fr[48:56] = (sym("E_RTO") << 40).to_bytes(8, "little")
+        fr[:64] = ent                    # due: with P_ADV = 0 (P_WIN = 0, P_MORE = 0, P_EV = E_RTO:
+        fr[0:4] = bytes(4)               # `tarm` put them in the entry)
         who = bytes(fr[26:30] + fr[34:36])
         if bytes(s[:6]) != who or fr[36] == 0: return self.did("gone")   # (`find`: no such connection)
         now, old = self.get("NOW", n=1), s[7]
@@ -2087,7 +2087,8 @@ def timer_runs(r, t, client, queue, rnd):
         ack, fin, ent = rnd(4), rnd(1) & 1, bytearray(fr[:64])
         ent[sym("T_TIME"):sym("T_TIME") + 4] = struct.pack("<I", (now - wait) % (1 << 32))
         ent[sym("T_ACK"):sym("T_ACK") + 4] = struct.pack("<I", (ack + opt("tack", 0, 0, 0, 1, rnd(4))) % (1 << 32))
-        ent[sym("T_TRY")], ent[sym("T_RTO")] = tries, rto
+        ent[sym("T_TRY"):sym("T_TRY") + 8] = (tries | sym("E_RTO") << 56).to_bytes(8, "little")   # (as `tarm` makes it)
+        ent[sym("T_RTO")] = rto
         queue(opt("n", 0, 1, 1, 2, 3, t.mask, t.mask + 1), bytes(ent))
         slot = t.m["slot"][1]
         slot[sym("C_FL2")] = slot[sym("C_FL2")] & ~2 | fin << 1
@@ -2157,7 +2158,7 @@ def timer_syns(r, t, look, kept3, rnd):
     assert all(t.path.count(w) >= 3 for w in ("none due", "one this tick", "answered")), t.path
 
 def timer_clock(env):
-    """clock as time passes (a QEMU of its own): x4 = TNOW = the counter by CNTDIV, NOW = bits
+    """clock as time passes (a QEMU of its own): w4 = TNOW = the counter by CNTDIV, NOW = bits
     17-24 of that, x0-x2 kept, never backwards; and a SYN that `tnote` kept is answered
     again by `tidle` once, a quarter of a second after it came and not before."""
     r, seen, M, FR = Run(), [], 1 << 32, bss("FR_OFF")
@@ -2196,7 +2197,7 @@ def timer_clock(env):
         got = struct.unpack("<5Q", r.res[c][2])
         lo, hi = r.res[a][0] // div % M, r.res[b][0] // div % M
         if (got[4] - lo) % M > (hi - lo) % M: fail("CNTDIV = %d: %d is not between %d and %d" % (div, got[4], lo, hi))
-        if u32(v) != got[4] or r.res[w][2][0] != got[4] >> 17 & 255: fail("TNOW or NOW is not as x4 = %#x says" % got[4])
+        if u32(v) != got[4] % M or r.res[w][2][0] != got[4] >> 17 & 255: fail("TNOW or NOW is not as x4 = %#x says" % got[4])
         if list(got[:3]) != x[:3]: fail("x0-x2 are not kept")
         if was is not None and was[0] == div and (got[4] - was[1]) % M >> 31: fail("backwards")
         was = (div, got[4])
@@ -2218,7 +2219,7 @@ def test_timer():
     bad = timer_clock(env)
     r, look, TS = Run(), [], sym("TSLOT")
     table_setup(r)
-    for a, b in (("sm", "msm"), ("geom", "mtrash"), ("tcp_tx", "mtx"), ("tcp_reset", "mrst"), ("tcp_sums", "msums")):
+    for a, b in (("sm", "msm"), ("geom", "mgeom"), ("tcp_tx", "mtx"), ("tcp_reset", "mrst"), ("tcp_sums", "msums")):
         r.call("tpatch", sym(a), sym(b))
     t = Tm(r, env, env["TT"] + 5 * TS)   # (the slot: one of the one bucket TLS is to have here)
     t.put("TT", 1, 8, 8)
@@ -2227,7 +2228,7 @@ def test_timer():
     for i in range(8):                   # tqslot: the place for a number
         x = [rnd(8) for _ in range(5)]
         r.call("tcon", *x, 0, keep, sym("tqslot"), dump=(keep, 40), name="tqslot %d" % i,
-               want=struct.pack("<5Q", env["TQB"] + ((x[4] & mask) << 6), x[1], 64, x[3], x[4]))
+               want=struct.pack("<5Q", env["TQB"] + ((x[4] & mask) << 6), x[1], x[2], x[3], x[4]))
     def client(mine=True, port=443):     # a frame, and the slot as its connection's (or another's)
         fr = tcp_frame(os.urandom(3) + b"\x02", rnd(2), port, seq=rnd(4), ack=rnd(4), n=128)
         s = bytearray(os.urandom(TS))

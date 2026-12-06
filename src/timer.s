@@ -5,12 +5,13 @@
 // and x8-x15 alone. A place in the queue or among the SYNs is a number and a mask: no
 // packet's number goes past the tables (`tables` made them of TMMASK + 1 places).
 
-// (What is loaded as a pair lies in os.s as a pair; one store sets P_WIN, P_MORE and P_EV.)
+// (What is loaded as a pair lies in os.s as a pair; one store sets T_TRY, P_WIN, P_MORE and
+// P_EV.)
 .if (TQT - TQH - 4) | (TMT - TMF - 8) | (TMMASK - THAND - 4) | (TNOW - TMMASK - 4)
   .error "timer.s takes TQH | TQT, TMF | TMT, THAND | TMMASK | TNOW for neighbours"
 .endif
-.if (P_MORE - P_WIN - 4) | (P_EV - P_MORE - 1)
-  .error "timer.s takes P_MORE and P_EV for bytes 4 and 5 behind P_WIN"
+.if (P_WIN - T_TRY - 2) | (P_MORE - P_WIN - 4) | (P_EV - P_MORE - 1)
+  .error "timer.s takes P_WIN, P_MORE and P_EV for bytes 2, 6 and 7 behind T_TRY"
 .endif
 .if (F_FIN - 2) | (P_ACK - P_SEQ - 4)
   .error "timer.s takes F_FIN for bit 1, and P_SEQ | P_ACK for neighbours"
@@ -21,10 +22,11 @@
 // first 64 bytes of the frame in hand (which say who the client is and how to reach it)
 // with, in place of what is of no use in them, the time, the client's ack as it is, how
 // often in a row it has been sent to in vain (TQTRY), and how long it waits the first time
-// (C_RTO). `tqrun` looks at them when the processor has nothing else to do. A connection
-// is in the queue once (F_ARMED: the caller's to look at); if the queue is full, it does
-// not join, and its next packet tries again.
-// Keeps x3 and x8-x15 (FR too); clobbers x0-x2, x4-x7, x16, x17.
+// (C_RTO); and, for when it is due (`tqrun`), no flags, a window of 0, P_MORE = 0 and
+// P_EV = E_RTO. `tqrun` looks at them when the processor has nothing else to do. A
+// connection is in the queue once (F_ARMED: the caller's to look at); if the queue is full,
+// it does not join, and its next packet tries again.
+// Keeps x3 and x8-x15 (FR too); clobbers x0-x2, x4-x7, x16, x17, v0-v3.
 tarm:   mov x17, x30
         bl tqtail                        // x0 = the queue's next place, w6 = how many wait,
         cmp w6, w5                       // w5 = how many places there are, less 1, w7 = the time
@@ -36,7 +38,8 @@ tarm:   mov x17, x30
         ldrb w4, [x24, #C_RTO]
         stur w7, [x0, #T_TIME - 64]
         stur w5, [x0, #T_ACK - 64]
-        sturb w6, [x0, #T_TRY - 64]
+        orr x6, x6, #E_RTO << 56
+        stur x6, [x0, #T_TRY - 64]
         sturb w4, [x0, #T_RTO - 64]
         ldrb w4, [x24, #C_FL2]
         orr w4, w4, #F_ARMED
@@ -44,12 +47,12 @@ tarm:   mov x17, x30
 9:      ret x17
 
 // tqslot: x0 = the queue's place for number w4 (which counts on for ever: the places go
-// round), x2 = its size, 64; w5 = TMMASK, w7 = TNOW. Keeps all but x0, x2, x5, x7, x16
-// (w4 too).
+// round); w5 = TMMASK, w7 = TNOW. Keeps all but x0, x5, x7, x16 (w4 too).
 // tqtail: the same for the queue's next place: w4 = how many have been put in (TQT), and
 // w6 = how many of them wait. (Clobbers x4 and x6 as well.)
-// tqput: the 64 bytes at x1 are that place's, and it is one of the queue's (x0, x2, w4 as
-// `tqtail` left them). Then x0 and x1 are behind them. Clobbers x0-x2, x4, x16.
+// tqput: the 64 bytes at x1 are that place's, and it is one of the queue's (x0, w4 as
+// `tqtail` left them). cp64: only the copy. Then x0 and x1 are behind them; both clobber
+// v0-v3 (and `tqput`: x4), and nothing else.
 tqtail: ldp w6, w4, [x28, #TQH]          // how many have been taken out, how many put in
         sub w6, w4, w6
         // falls through
@@ -57,11 +60,14 @@ tqslot: ldp w5, w7, [x28, #TMMASK]
         and w0, w4, w5
         ldr x16, [x28, #TQB]
         add x0, x16, x0, lsl #6
-        mov x2, #64
         ret
 tqput:  add w4, w4, #1
         str w4, [x28, #TQT]
-        b copy
+cp64:   ldp q0, q1, [x1], #32
+        ldp q2, q3, [x1], #32
+        stp q0, q1, [x0], #32
+        stp q2, q3, [x0], #32
+        ret
 
 // tqrun: the connection that has been in that queue the longest (if there is one). If it
 // has not waited as long as its round trip says yet (C_RTO, in units of 1/64 s: a quarter
@@ -77,14 +83,14 @@ tqput:  add w4, w4, #1
 // up, and keep one of the queue's 4 n places: with all of them taken, nobody's timer runs.)
 // TNOW is as `tidle` has just read it. Clobbers x0-x17, v0-v7, x24, FR.
 // (x3 = where to return, until the connection is in hand: `tqslot`, `tqtail`, `tqput`,
-// `copy`, `find` and `hold` keep it. Then the stack has it, above what C_AGE said.)
+// `cp64`, `find` and `hold` keep it. Then the stack has it, above what C_AGE said.)
 tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how many put in
         cmp w4, w6
         b.eq 9f                          // nobody waits
         mov x3, x30
         add w7, w4, #1
         str w7, [x28, #TQH]
-        bl tqslot                        // (w7 = the time, x2 = 64)
+        bl tqslot                        // (w7 = the time)
         mov x1, x0                       // x1 = the one that has waited the longest
         ldur w8, [x1, #T_TIME]
         sub w7, w7, w8                   // so long
@@ -98,28 +104,24 @@ tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how ma
         bl tqtail                        // not yet: to the back
         bl tqput
 1:      ret x3
-2:      mov x0, x25                      // it is due: its frame as if it had just come,
-        bl copy
-        str wzr, [x25, #P_ADV]           // with an ack that moves nothing, a window of 0 (what
-        mov x4, #E_RTO << 40             // the client took when that frame came, it need not
-        str x4, [x25, #P_WIN]            // take now: on the timer's word nothing new goes),
-        bl find                          // and P_MORE = 0, P_EV = E_RTO
-        b.cs 1b                          // (the connection is no more,
+2:      mov x0, x25                      // it is due: its frame as if it had just come, with
+        bl cp64                          // a window of 0 and P_EV = E_RTO (`tarm`: what the
+        str wzr, [x25, #P_ADV]           // client took then, it need not take now: on the timer's
+        bl find                          // word nothing new goes), and an ack that moves nothing.
+        b.cs 1b                          // (The connection is no more,
         bl hold                          // or its slot another's by now.) In use from here on, as
         b.ne 1b                          // for a packet of its client's. But this is none: when the
         stp x4, x3, [sp, #-16]!          // client was last heard is kept, and put back at the end
-        ldrb w4, [x24, #C_FL2]
-        and w4, w4, #~F_ARMED
-        strb w4, [x24, #C_FL2]
-        bl sm
+        ldrb w12, [x24, #C_FL2]
+        and w12, w12, #~F_ARMED
+        strb w12, [x24, #C_FL2]
+        bl sm                            // (keeps x0-x15)
         b.cc 5f                          // (another connection of that client's)
-        bl geom
-        ldr w4, [x28, #TXEND]
-        ldrb w5, [x24, #C_FL2]
-        ubfx w5, w5, #1, #1              // (F_FIN: our FIN takes a number too)
-        add w4, w4, w5
+        bl geom                          // w13 = TXEND (keeps x4 and x12)
+        ubfx w5, w12, #1, #1             // (F_FIN: our FIN takes a number too)
+        add w13, w13, w5
         ldr w5, [x24, #C_ACK]
-        cmp w4, w5
+        cmp w13, w5
         b.eq 5f                          // (it has everything)
         ldrb w6, [x25, #T_TRY]
         ldur w7, [x25, #T_ACK]
@@ -130,12 +132,12 @@ tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how ma
 3:      cmp w6, #6
         b.ls 4f
         mov w6, #6                       // (16 s at a time from here on.) And a client that has
-        ldrb w4, [x28, #NOW]             // said nothing at all for a minute or two while we sent
-        ldrb w5, [sp]                    // to it in vain has gone: that was the connection. (One
-        sub w4, w4, w5                   // that takes no more for now, and says so each time it
-        adr x30, 5f                      // is sent to, stays.) `tcp_reset` comes back to where
-        tst w4, #0xfe                    // `tcp_tx` does: the slot is free then, and `own` sees
-        b.ne tcp_reset                   // that it is
+        ldrb w5, [x28, #NOW]             // said nothing at all for a minute or two while we sent
+        sub w5, w5, w4                   // to it in vain (w4: `hold`) has gone: that was the
+        adr x30, 5f                      // connection. (One that takes no more for now, and says
+        tst w5, #0xfe                    // so each time it is sent to, stays.) `tcp_reset` comes
+        b.ne tcp_reset                   // back to where `tcp_tx` does: the slot is free then,
+                                         // and `own` sees that it is
 4:      strb w6, [x28, #TQTRY]
         bl tcp_tx
         strb wzr, [x28, #TQTRY]
@@ -167,10 +169,10 @@ tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how ma
 // Keeps x3 and x8-x15, x17 (FR too); clobbers x0-x2, x4-x7, x16.
 tnote:  ldr w2, [x28, #RXLEN]
         cmp w2, #120
-        b.hi 9f
+        b.hi 9b                          // (`tqrun`'s ret)
         ldrb w4, [x28, #TTRY]
         add w4, w4, #1                   // (the next time)
-        tbnz w4, #2, 9f
+        tbnz w4, #2, 9b
         ldr w5, [x28, #HKO + 12]
         ldp w6, w7, [x28, #TMMASK]       // (and TNOW)
         and w5, w5, w6                   // its place
@@ -181,7 +183,6 @@ tnote:  ldr w2, [x28, #RXLEN]
         stp w2, w4, [x0], #8
         mov x1, x25
         b copy
-9:      ret
 
 // tidle: the clock is read (TNOW, NOW), and the next places of the SYNs of late are looked
 // at, up to the next multiple of 8: one that has waited long enough? Then it is answered
@@ -195,7 +196,6 @@ tidle:  str x30, [sp, #-16]!
         ldp w7, w5, [x28, #THAND]        // how far we are; how many places, less 1
 1:      and w9, w7, w5
         add w7, w7, #1
-        str w7, [x28, #THAND]
         ldr w10, [x6, x9, lsl #2]
         sub w11, w4, w10                 // how long it has been there, if anything is (signed:
         cmp w11, #512                    // one noted this very tick may be a tick ahead)
@@ -203,11 +203,11 @@ tidle:  str x30, [sp, #-16]!
         b.ne 2f
         tst w7, #7
         b.ne 1b
-9:      ldr x30, [sp], #16
-        ret
-2:      ldr w11, [x28, #TLAST]
+2:      str w7, [x28, #THAND]            // (eq: none was)
+        b.eq 9f
+        ldr w11, [x28, #TLAST]
         cmp w4, w11
-        b.eq 9b
+        b.eq 9f
         str w4, [x28, #TLAST]
         str wzr, [x6, x9, lsl #2]        // out of its place,
         add x1, x8, x9, lsl #7
@@ -224,16 +224,16 @@ tidle:  str x30, [sp, #-16]!
         and w2, w2, #0x3c                // (as `tcp` has it where the checksum has been found
         bl tcp_sums                      // right: a SYN is its header)
         strb wzr, [x28, #TTRY]
-        b 9b
+9:      ldr x30, [sp], #16
+        ret
 
-// clock: x4 (and TNOW) = the time in ticks of 1/2048 s: the processor's counter by CNTDIV
-// (what it counts in a tick: `tables`); NOW = the time in units of 64 s. Keeps all but x3
-// and x4 (the flags too).
+// clock: w4 (and TNOW) = the time in ticks of 1/2048 s: the processor's counter by CNTDIV
+// (what it counts in a tick: `tables`; x4 has the bits above it too); NOW = the time in
+// units of 64 s. Keeps all but x3 and x4 (the flags too).
 clock:  mrs x4, cntpct_el0
         ldr x3, [x28, #CNTDIV]
         udiv x4, x4, x3
         str w4, [x28, #TNOW]
         lsr x3, x4, #17
         strb w3, [x28, #NOW]
-        mov w4, w4
         ret

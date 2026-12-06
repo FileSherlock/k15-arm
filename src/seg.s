@@ -29,11 +29,10 @@ respond:
 oohold: mov x15, x30
         bl ooent                         // x3 = the place, w16 = the client's word; eq: its own is there
         ldr w17, [x25, #P_SEQ]
-        b.ne 1f
         ldr w5, [x3, #OO_SEQ]
-        cmp w17, w5
-        b.pl 2f                          // (the one kept comes first)
-1:      stp w16, w17, [x3, #OO_TAG]      // whose it is, its sequence number,
+        ccmp w17, w5, #8, eq
+        b.pl 2f                          // (its own, and the one kept comes first)
+        stp w16, w17, [x3, #OO_TAG]      // whose it is, its sequence number,
         ldrb w5, [x25, #P_FL]
         and w5, w5, #1
         stp w2, w5, [x3, #OO_LEN]        // its length, whether it had a FIN,
@@ -97,7 +96,7 @@ hsnew:  mov w5, #16
         ret
 
 // tcp_send: x2 bytes at x1 to the client of connection x24, in segments, from our sequence
-// number w3; flags w4 on the last. If it takes several segments, none of them acknowledges
+// number w3; flags w4 on the last (as `tcp_seg`). If it takes several segments, none of them acknowledges
 // the last byte the client sent: the client then keeps sending that byte until it has all
 // of the answer, whichever part gets lost, and it is acknowledged when its ack says so
 // (F_DEFER, in `tcp`). Not when we close: then there is no later.
@@ -105,7 +104,7 @@ hsnew:  mov w5, #16
 // again because of a duplicate ack is sent for a packet that brought nothing, and its
 // segments would acknowledge everything; if the one that fills the hole is lost again, and
 // the client's next duplicate ack too, nobody has anything left to send.)
-// Clobbers x0-x17 and the flags.
+// Clobbers x0-x17, v0 and the flags.
 tcp_send:
         ldrb w5, [x24, #C_FLG]
         ubfx w6, w5, #2, #2
@@ -118,97 +117,110 @@ tcp_send:
         cbz w2, 2f                       // (an ack and nothing else says what acks say now)
 1:      bfi w5, w8, #F_DEFER_BIT, #1
         strb w5, [x24, #C_FLG]
-2:      ldr w0, [x24, #C_NXT]            // what they acknowledge (`ackno`)
+// segack: tcp_seg with w0 = what we acknowledge (`ackno`), from w5 = C_FLG; w6 = a segment's
+// bytes (`sendseg` too).
+2:
+segack: ldr w0, [x24, #C_NXT]
         ubfx w7, w5, #F_DEFER_BIT, #1
         sub w0, w0, w7
         b 0f
 
 // tcp_seg: send one segment to the sender of the frame in FR: x2 bytes at x1 (65535 at
-// most), flags w4, sequence number w3, ack w0. Clobbers x0-x17 and the flags.
+// most), flags w4, sequence number w3, ack w0. Clobbers x0-x17, v0 and the flags.
+// (Fewer than eight bytes: as many in front of x1 are read too; none if x2 = 0.)
 // With `tcp_send`: x20 = what is left to send, w21 = so many bytes, x22 = from this number
-// | the ack, x23 = the last segment's flags | a segment's bytes; x19 = the frame.
+// | the ack, x23 = the last segment's header word of flags | a segment's bytes; x19 = the
+// frame. The checksums are summed as the header is made, and the bytes as they are copied:
+// nothing is read back from the frame (which on the Pi is memory that is not cached).
 tcp_seg:
         mov w6, #0xffff                  // (all of it in one segment)
-0:      stp x19, x30, [sp, #-48]!
-        stp x20, x21, [sp, #16]
-        stp x22, x23, [sp, #32]
+0:      mov x16, x30
+        bl ecin                          // (curves.s: x19-x23 kept, x30 too)
         mov x20, x1
         mov w21, w2
         lsl x22, x3, #32
         bfxil x22, x0, #0, #32
-        orr x23, x6, x4, lsl #32
+        mov w12, #0xffff0050             // The last one's TCP header from its 13th byte: a
+        bfi w12, w4, #8, #8              // header of 20 bytes; the flags; window: we take
+        tbz w4, #1, 5f                   // whatever comes, at once; checksum 0 for now,
+        add w12, w12, w2, lsl #2         // nothing urgent. (A SYN's "payload" is its options:
+5:      orr x23, x6, x12, lsl #32        // so much longer its header.)
 1:      bl txbuf                         // x19 = a frame; and the ring is ours until `txgo`
         mov x0, x19
         bl ethhdr                        // to the sender's card, from ours
         cmp w21, w23
         csel w7, w21, w23, ls            // x7 = this segment's bytes,
-        mov w4, #0x10
-        lsr x8, x23, #32
-        csel w4, w8, w4, ls              // w4 = its flags: an ack, before the last
+        lsr x10, x23, #32
+        mov w4, #0xffff1050
+        csel w12, w10, w4, ls            // w12 = that word of its header: an ack, before the last
         movz w6, #0x0008                 // IPv4, a header of 20 bytes, nothing special,
         movk w6, #0x0045, lsl #16
         add w8, w7, #40
         rev16 w8, w8                     // so many bytes with the headers, no id
         stp w6, w8, [x0], #8
-        movz w6, #0x0040                 // never to be fragmented; and where TTL and protocol
-        movk w6, #0xf1bf, lsl #16        // go, until the TCP checksum is made: what makes the
-        stp w6, wzr, [x0]                // ten bytes from the length on count as a pseudo
-                                         // header's protocol and TCP length (-0x400e: less the
-                                         // IP header's 20, plus 6, less this word's 0x4000)
-        ldr x6, [x25, #P_IP]             // The addresses: from ours, which is where the frame
-        ror x6, x6, #32                  // in hand was sent to, to the client's;
-        str x6, [x19, #26]
-        ldr w6, [x25, #P_PORTS]          // and the ports, which follow them there, likewise
+        ldr x6, [x25, #P_IP]             // (the addresses, as the client has them: the same sum)
+        add w8, w8, #0x6c5               // (and what the header has besides)
+        adds x4, x6, x8
+        bl csumf                         // w4 = the IP header's checksum
+        movz w9, #0x0040                 // never to be fragmented, TTL 64, TCP
+        movk w9, #0x0640, lsl #16
+        stp w9, w4, [x0]
+        ror x9, x6, #32                  // The addresses: from ours, which is where the frame
+        str x9, [x19, #26]               // in hand was sent to, to the client's
+        add w9, w7, #26                  // TCP's checksum (all from here on): the pseudo header
+        adds x4, x6, x9, lsl #8          // (protocol 6, TCP's length: << 8 turns a sum's bytes)
+        ldr w6, [x25, #P_PORTS]          // and the ports, which follow the addresses there,
+        adcs x4, x4, x6                  // likewise
         ror w6, w6, #16
         str w6, [x19, #34]
-        rev x6, x22
-        str x6, [x19, #38]               // sequence number, ack
-        mov w6, #0xffff0050              // a header of 20 bytes; window: we take whatever
-        bfi w6, w4, #8, #8               // comes, at once; the flags
-        tbz w4, #1, 2f
-        add w6, w6, w7, lsl #2           // (a SYN's "payload" is its options: so much longer its header)
-2:      str x6, [x19, #46]               // (and checksum 0 for now, nothing urgent)
+        rev x11, x22                     // sequence number, ack
+        adcs x4, x4, x11
+        adcs x4, x4, x12                 // and the rest
         add x0, x19, #54
-        mov x1, x20
-        mov x2, x7
-        bl copy
-        add x1, x19, #16
-        add x2, x7, #38
-        bl csum                          // (keeps x7)
-        strh w4, [x19, #50]
-        mov w6, #0x0640
-        strh w6, [x19, #22]              // TTL 64, TCP (and checksum 0)
-        add x1, x19, #14
-        mov x2, #20
-        bl csum
-        strh w4, [x19, #24]
+        cbz w7, 4f                       // What it brings, copied and summed eight bytes at a
+        sub x5, x7, #8                   // time: the last eight (if there are fewer: as many in
+        ldr x3, [x20, x5]                // front of them too, read, and written over the
+        str x3, [x0, x5]                 // header, which is written later),
+        neg x6, x7, lsl #3
+        lsr x3, x3, x6                   // of which those from the last multiple of 8 on count;
+        adcs x4, x4, x3
+        sub x5, x7, #1
+        and x5, x5, #-8
+        cbz x5, 4f
+3:      sub x5, x5, #8                   // then the eight before them, down to the first
+        ldr x3, [x20, x5]
+        str x3, [x0, x5]
+        adcs x4, x4, x3
+        cbnz x5, 3b
+4:      bl csumf
+        orr x12, x12, x4, lsl #32
+        stp x11, x12, [x0, #-16]
         add x2, x7, #54
         bl txgo
         add x20, x20, w23, uxtw          // The next segment, if this was not all:
         add x22, x22, x23, lsl #32
         subs w21, w21, w23
         b.hi 1b
-        ldp x20, x21, [sp, #16]
-        ldp x22, x23, [sp, #32]
-        ldp x19, x30, [sp], #48
-        ret
+        b ecout
 
 // csum: w4 = the Internet checksum of the x2 bytes at x1, as it lies in memory (0: what
 // was summed had its checksum in it, and that was right), 16 bits and no more.
 // Eight bytes at a time; x2 may be odd, or 0: no byte behind them counts, though up to
-// eight are read. Clobbers x3-x6, v0 and the flags; x1, x2 and x7 up are kept.
+// eight are read. Clobbers x3-x6, v0 and the flags; x0-x2 and x7 up are kept.
+// csumf: the same of x4 and the carry (a sum of eight-byte pieces, as `tcp_seg` makes it).
+// Clobbers x4, v0 and the flags, and nothing else.
 csum:   lsl x5, x2, #3                   // (8 x the bytes that do not fill eight: what a shift takes of it)
         mov x6, #-1
         lsl x6, x6, x5
         bic x5, x2, #7
         ldr x3, [x1, x5]                 // Those bytes first, without what is behind them
         bics x4, x3, x6                  // (and no carry yet);
-        cbz x5, 2f
+        cbz x5, csumf
 1:      sub x5, x5, #8                   // then eight at a time, from the last down, the
         ldr x3, [x1, x5]                 // carry going round with them
         adcs x4, x4, x3
         cbnz x5, 1b
-2:      adc x4, x4, xzr                  // (never carries: the sum was not all ones)
+csumf:  adc x4, x4, xzr                  // (never carries: the sum was not all ones)
         fmov d0, x4
         uaddlv s0, v0.4h                 // Its four words added up: 18 bits; the two of that:
         uaddlv s0, v0.4h                 // 17; and of that: 16, with every carry in

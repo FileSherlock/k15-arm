@@ -80,7 +80,9 @@ sendrun:
         b.hs 4f
         ldp w8, w9, [x28, #TXM]          // w8 = TXM, w9 = TXP
         udiv w3, w6, w8                  // w3 = which record,
-        msub w6, w3, w8, w6              // w6 = how far into it
+        msub w6, w3, w8, w6              // w6 = how far into it,
+        add x0, x28, #OB                 // where it is sealed,
+        add x6, x0, x6                   // and where in that we begin
         stp x19, x30, [sp, #-32]!
         stp x4, x6, [sp, #16]
         ldr w2, [x28, #TXL]
@@ -91,40 +93,36 @@ sendrun:
         madd x1, x3, x9, x1              // which are here;
         add w3, w3, w12                  // the record's number
         add x19, x24, #C_KIV
-        add x0, x28, #OB
         mov w4, #23                      // (what it holds: application data)
         bl seal                          // x0 = its end
-        ldp x3, x6, [sp, #16]            // the sequence number, how far into the record
+        ldp x3, x1, [sp, #16]            // the sequence number; from here
         ldp x19, x30, [sp], #32
-        add x1, x28, #OB
-        add x1, x1, x6                   // From here
         sub x2, x0, x1                   // so many bytes go,
         add w10, w3, w2                  // and up to here
         ldr w13, [x28, #TXEND]
-        ldrb w14, [x24, #C_FLG]
+        ldrb w5, [x24, #C_FLG]
         mov w4, #0x10
         cmp w10, w13
         b.ne 2f
         mov w4, #0x18                    // (the last of it: push)
-        tbz w14, #0, 2f
+        tbz w5, #0, 2f
 1:      orr w4, w4, #1                   // Closed: our FIN, which takes a number too
         ldrb w9, [x24, #C_FL2]
         orr w9, w9, #F_FIN
         strb w9, [x24, #C_FL2]
         add w10, w13, #1
-2:      ldp w0, w9, [x24, #C_NXT]        // w0 = C_NXT, w9 = C_SND, which moves on if this is
-        sub w9, w9, w10                  // further. (Sequence numbers go round: which of two is
-        tbz w9, #31, 3f                  // further says the sign of their difference, not a
-        str w10, [x24, #C_SND]           // comparison.)
-3:      ubfx w9, w14, #F_DEFER_BIT, #1   // What we acknowledge (`ackno`)
-        sub w0, w0, w9
-        ldrb w9, [x25, #P_EV]
+2:      ldr w9, [x24, #C_SND]            // C_SND moves on if this is further. (Sequence
+        sub w9, w9, w10                  // numbers go round: which of two is further says
+        tbz w9, #31, 3f                  // the sign of their difference, not a comparison.)
+        str w10, [x24, #C_SND]
+3:      ldrb w9, [x25, #P_EV]
         orr w9, w9, #E_SENT
         strb w9, [x25, #P_EV]
-        b tcp_seg
-4:      ldrb w14, [x24, #C_FLG]          // Behind them: nothing but our FIN can go
+        mov w6, #0xffff                  // (one segment)
+        b segack                         // with what we acknowledge (w5 = C_FLG: `ackno`)
+4:      ldrb w5, [x24, #C_FLG]           // Behind them: nothing but our FIN can go
         mov w3, w13
         mov w2, #0
         mov w4, #0x10
-        tbnz w14, #0, 1b
+        tbnz w5, #0, 1b
         ret
