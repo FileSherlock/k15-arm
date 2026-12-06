@@ -7,12 +7,9 @@
 // what is due. Never returns. (Its way in is `poll`: the `tcp` in front of it is for a
 // frame that came, which then goes on to the next.)
 1:      bl tcp
-poll:   bl nicrx                         // a frame into FR, its length in RXLEN (eq: none)
-        b.ne 1b
-.if VIRT
-        bl txkick                        // none: tell the card what we have queued for it
-.endif                                   // (genet's has nothing to tell: `txgo` has),
-        bl tidle                         // see who has waited too long for an ack,
+poll:   bl nicrx                         // a frame into FR, its length in RXLEN (eq: none,
+        b.ne 1b                          // and the card has heard of what we queued for it)
+        bl tidle                         // none: see who has waited too long for an ack,
         bl tqrun
         ldr w0, [x28, #POOLN]            // and get on with the next signatures if there are
         cbnz w0, poll                    // none left

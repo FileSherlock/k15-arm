@@ -331,11 +331,13 @@ SHTAIL: .byte 0x13, 0x01, 0x00, 0x00, 0x2e, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04
 
 .if VIRT == 0
 // What `nicinit` (genet.s) writes to the card's registers, in U-Boot's order: offset, value
-// (a halfword; + 1 if a dword with the value follows, which a table's first has: else 0).
+// (halfwords: the offset + 1 and the value if it fits in one, + 3 and its two halves if
+// not; the offset alone if it is 0, which a table's first is not).
 .macro gw off, val
-  .if \val
-        .hword \off + 1
-        .long \val
+  .if \val >> 16
+        .hword \off + 3, \val & 0xffff, \val >> 16
+  .elseif \val
+        .hword \off + 1, \val
   .else
         .hword \off
   .endif

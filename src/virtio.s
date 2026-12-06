@@ -36,10 +36,12 @@ nicin1: li x2, VIRTIO
         mov w4, #3
         str w4, [x2, #0x70]              // ACKNOWLEDGE | DRIVER
         mov w4, #1
-        stp w4, w4, [x2, #0x20]          // DriverFeatures and DriverFeaturesSel, twice: whichever
-        stp w4, wzr, [x2, #0x20]         // of the two a pair writes first, word 1 = VERSION_1
-        mov w5, #1 << 5                  // (bit 32), and word 0, which the second pair selects,
-        str w5, [x2, #0x20]              // = MAC (bit 5)
+        mov w5, #1 << 5
+        stp w5, w4, [x2, #0x20]          // DriverFeatures word 0 (DriverFeaturesSel is 0 since
+        str w4, [x2, #0x20]              // the machine's reset) = MAC (bit 5), Sel = 1, word 1 =
+                                         // VERSION_1 (bit 32). (QEMU writes a pair in address
+                                         // order; the other way round only MAC would not be
+                                         // asked for, and QEMU's configuration has it anyway.)
         mov w5, #11
         str w5, [x2, #0x70]              // FEATURES_OK
         ldr x5, [x2, #0x100]             // its configuration: the MAC comes first
@@ -84,15 +86,21 @@ nicin1: li x2, VIRTIO
 
 // nicrx: the next frame the device has for us, if there is one: to FR (x25; copied in 32s,
 // so up to 32 bytes more), its length to RXLEN, its buffer back to the device, and ne.
-// None: eq. A frame of more than 1514 bytes (or with less than the device's header) is
-// dropped: eq as well. Clobbers x0-x8, x16, x17, v0, v1.
+// None: eq, and the device hears of what we have queued for it (`txkick`: `poll` needs that
+// then; not in a test build, where `tnic` sees `txbuf` wait for the device). A frame of
+// more than 1514 bytes (or with less than the device's header) is dropped: eq as well.
+// Clobbers x0-x8, x16, x17, v0, v1.
 nicrx:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring first
         ldrh w3, [x16, #Q_AVAIL + 2]     // buffers given to the device: N, and each that came back
         ldrh w6, [x16, #Q_USED + 2]      // buffers it has used (16 bits of each count)
         ldr w7, [x28, #VRXK]
         sub w6, w6, w7                   // + N
-        cmp w3, w6, uxth
-        b.eq 9f                          // as many: none has come back since
+        cmp w3, w6, uxth                 // as many: none has come back since
+.if TEST
+        b.eq 9f                          // (`tnic`, test/drv.s, tells the device itself, or not)
+.else
+        b.eq txkick
+.endif
         dmb ishld                        // (then what it wrote before saying so is there to read)
         bic w4, w3, w7                   // the oldest one's place in the used ring
         add x5, x16, x4, lsl #3
@@ -164,7 +172,7 @@ txgo:
 
 // txkick: tells the device that there are frames to send, if there are some it has not
 // been told about (TXK = 1) and it wants to be told. That costs more than all else we do
-// for a frame, so `poll` does it when nothing more has come, not for every frame.
+// for a frame, so `nicrx` does it when nothing more has come (for `poll`), not for every one.
 // Keeps the flags and every register but x16, x17.
 .if TEST
 vtxkick:

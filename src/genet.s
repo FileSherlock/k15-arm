@@ -58,12 +58,15 @@ nicinit:
         tbnz w1, #31, 1b                 // (the mailbox is full)
         orr w1, w19, #0xc0000000         // where the firmware sees that memory,
         orr w1, w1, #8                   // and the channel
-        str w1, [x8, #0x20]
+        dsb st                           // (the message in memory first: wmb, as Linux's
+        str w1, [x8, #0x20]              // raspberrypi.c has it: the VideoCore is no part of
+                                         // our shareability domain)
 2:      ldr w2, [x8, #0x18]
         tbnz w2, #30, 2b                 // (it is empty: no answer yet)
         ldr w2, [x8]
         cmp w2, w1
         b.ne 2b                          // (not the answer to this)
+        dsb ld                           // (the answer, then what it says: rmb)
         ldur x10, [x19, #20]
         str x10, [x28, #MAC]             // (six bytes, and two that nobody reads)
 
@@ -83,14 +86,13 @@ nicinit:
         str w1, [x8, #UMAC_MAC1]
         mov w1, #0x8000                  // every descriptor gets its buffer; a receive one
         movk w1, #0x0800, lsl #16        // says: the card's (DMA_OWN), 2048 bytes of room
-        add x3, x19, #0x80, lsl #12      // (the transmit buffers: 512 KiB on)
-3:      stp w1, w19, [x4], #8
+3:      add w3, w19, #0x80, lsl #12      // (a transmit buffer: 512 KiB on)
+        stp w1, w19, [x4], #8
         str wzr, [x4], #4
         stp wzr, w3, [x5], #8
         str wzr, [x5], #4
-        add x3, x3, #2048
         add x19, x19, #2048
-        tst x19, #0x7ffff                // (until x19 is where x3 began)
+        tst x19, #0x7ffff                // (until x19 is where the transmit buffers begin)
         b.ne 3b
         bl gtab                          // both rings go
 
@@ -119,9 +121,8 @@ nicinit:
         bl mdio
 5:      movz w1, #0x0821, lsl #16        // BMSR: until the link is up and negotiated
         bl mdio
-        mov w1, #0x24
-        bics w1, w1, w0
-        b.ne 5b
+        tbz w0, #2, 5b                   // (LSTATUS)
+        tbz w0, #5, 5b                   // (ANEGCOMPLETE)
         ldr w1, [x8, #EXT_RGMII_OOB_CTRL] // The MAC's side of the wires to the PHY: RGMII
         orr w1, w1, #0x70                // (RGMII_MODE_EN), the link is there (RGMII_LINK),
         eor w1, w1, #0x20                // no word of it in the frames (OOB_DISABLE off),
@@ -140,24 +141,27 @@ nicinit:
         ret x15                          // at that speed, and on: TX_EN | RX_EN
 
 // mdio: the PHY's register as w1 says (2 << 26 to read or 1 << 26 to write, PHY 1 << 21,
-// register << 16, data); w0 = what was read. x8 = GENET. Clobbers w1.
+// register << 16, data); w0 = what was read in bits 0-15 (above them the command's: every
+// caller looks at bits 0-15 only). x8 = GENET. Clobbers w1.
 mdio:   str w1, [x8, #MDIO_CMD]
         orr w1, w1, #1 << 29
         str w1, [x8, #MDIO_CMD]          // START_BUSY
 1:      ldr w0, [x8, #MDIO_CMD]
         tbnz w0, #29, 1b
-        and w0, w0, #0xffff
         ret
 
 // gtab: the registers the table at x9 names get its values, each with some time behind it
-// (U-Boot waits 10 us after some): an offset (a halfword; 0 ends), + 1 if a value (a dword)
-// follows; else the value is 0, which is what the time behind the one before leaves in w3.
-// x8 = GENET; x9 moves on past the end. Clobbers w1, w3.
+// (U-Boot waits 10 us after some): an offset (a halfword; 0 ends), + 1 if a halfword of
+// value follows, + 3 if two (low, high); else the value is 0, which is what the time behind
+// the one before leaves in w3. x8 = GENET; x9 moves on past the end. Clobbers w1-w3.
 gtab:   ldrh w1, [x9], #2
         cbz w1, 2f
         tbz w1, #0, 1f
-        ldr w3, [x9], #4
-        sub w1, w1, #1
+        ldrh w3, [x9], #2
+        tbz w1, #1, 4f
+        ldrh w2, [x9], #2
+        orr w3, w3, w2, lsl #16
+4:      and w1, w1, #~3
 1:      str w3, [x8, x1]
         mov w3, #0x8000
 3:      subs w3, w3, #1
@@ -165,16 +169,17 @@ gtab:   ldrh w1, [x9], #2
         b gtab
 2:      ret
 
-// nicrx: the next frame the card has for us to FR (and up to 31 bytes behind it), its
+// nicrx: the next frame the card has for us to FR (and up to 32 bytes behind it), its
 // length (1514 at most) to RXLEN; ne. eq: there is none, or it was damaged or too long and
-// is dropped. Clobbers x0-x3, x8-x13, v0, v1.
+// is dropped. Clobbers x0-x2, x8-x13, v0, v1.
 nicrx:  movz x8, #GENET_HI, lsl #16
         movk x8, #RDMA
         ldr w9, [x8, #DMA_PROD_INDEX_R]
         ldr w10, [x8, #DMA_CONS_INDEX_R]
         eor w9, w9, w10
-        ands w3, w9, #0xffff
+        tst w9, #0xffff
         b.eq 3f
+        dmb oshld                        // (what the card says comes before what it wrote: readl)
         and w11, w10, #0xff
         add w11, w11, w11, lsl #1
         add x11, x8, x11, lsl #2         // its descriptor
@@ -183,9 +188,9 @@ nicrx:  movz x8, #GENET_HI, lsl #16
         sub w2, w2, #2                   // (RBUF_ALIGN_2B)
         mov w13, #1518
         tst w12, #0x1f                   // overrun, CRC, RXER, not an octet, too long
-        ccmp w2, w13, #2, eq
-        csel w3, wzr, w3, hi             // (not one to take)
-        b.hi 2f
+        ccmp w2, w13, #2, eq             // (hi: not one to take,
+        ccmp w2, w2, #0, hi              // and then eq)
+        b.eq 2f
         sub w13, w13, #4                 // (if the card counts the CRC in, which Linux says
         cmp w2, w13                      // it doesn't unless CMD_CRC_FWD: a frame of 1514
         csel w13, w13, w2, hi            // bytes still is one; what is longer than that
@@ -195,10 +200,9 @@ nicrx:  movz x8, #GENET_HI, lsl #16
 1:      ldp q0, q1, [x1], #32
         stp q0, q1, [x0], #32
         subs w2, w2, #32
-        b.hi 1b
+        b.pl 1b                          // (ends below zero: ne, and nothing changes that)
 2:      add w10, w10, #1
         str w10, [x8, #DMA_CONS_INDEX_R] // the buffer is the card's again
-        cmp w3, #0
 3:      ret
 
 // txbuf: x19 = where to build the next frame to send (2 KiB of room): each frame has its
@@ -231,6 +235,7 @@ txgo:   movz x16, #GENET_HI, lsl #16
         and x16, x17, #-4096
         ldr w17, [x16, #DMA_PROD_INDEX_T]
         add w17, w17, #1
+        dmb oshst                        // (the frame and its descriptor first: writel)
         str w17, [x16, #DMA_PROD_INDEX_T]
         // falls through
 

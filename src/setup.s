@@ -8,6 +8,9 @@
 .if (S_ES - S_EH - 32) | (TMF - OOBASE - 8) | (HSP - TMT - 8) | (CNTDIV - TQB - 8) | (BUCKET * TSLOT - 2048)
   .error "setup.s takes S_EH | S_ES, OOBASE | TMF, TMT | HSP, TQB | CNTDIV for neighbours, a TLS bucket for 2 KiB"
 .endif
+.if (KT & 0x7ff) ^ 0x400
+  .error "shaconst ends where bit 10 of its pointer turns 0: KT is to be 0x400 mod 0x800"
+.endif
 
 // shaconst: the SHA-256 constants from their definition: KT[i] = frac(cbrt(prime i)) * 2^32
 // for the first 64 primes (in doubles, y = sqrt(p / y) until y^3 = p), HT[i] =
@@ -16,32 +19,29 @@
 // not called: `_start` falls through to it, and it to `setup` (a test build's returns:
 // test/drv.s calls it).
 shaconst:
-        add x12, x28, #KT + 256
+        add x12, x28, #KT + 252          // K[63] first
         add x13, x28, #HT
         mov w9, #312
 1:      sub w9, w9, #1                   // the next candidate down
-        mov w10, w9
-2:      sub w10, w10, #1                 // its largest divisor below itself:
-        udiv w11, w9, w10
+        sub w10, w9, #1
+2:      udiv w11, w9, w10                // and its divisors from below itself down:
         msub w11, w11, w10, w9
-        cbnz w11, 2b
-        cmp w10, #1                      // 1, if it is a prime
-        b.ne 1b
+        sub w10, w10, #1
+        cbnz w11, 2b                     // the first that divides it is 1 (and w10 = 0 now)
+        cbnz w10, 1b                     // if it is a prime
         ucvtf d0, w9                     // p
-        fmov d1, d0                      // y
-3:      fdiv d2, d0, d1                  // y = sqrt(p / y), 64 times (w11 counts from the 0
-        fsqrt d1, d2                     // the division left): each step halves y's distance
-        add w11, w11, #1                 // to the root (in logarithms), and from the 42nd on
-        tbz w11, #6, 3b                  // its 32 bits of fraction are right for all 64 primes
-        fcvtzu x10, d1, #32
-        str w10, [x12, #-4]!             // (the low 32 bits: the fraction)
-        fsqrt d1, d0
+        fsqrt d1, d0                     // y = sqrt(p): HT's, and where y starts
         fcvtzu x10, d1, #32
         and x11, x12, #0x1c
         eor x11, x11, #4                 // (the state's words lie in swapped pairs: `shablk`)
         str w10, [x13, x11]
-        tst x12, #0xff
-        b.ne 1b
+3:      fdiv d2, d0, d1                  // y = sqrt(p / y) until w11 (from that index, 0-28)
+        fsqrt d1, d2                     // is 128: 100 to 128 steps, each halving y's distance
+        add w11, w11, #1                 // to the root (in logarithms); from the 40th on, its
+        tbz w11, #7, 3b                  // 32 bits of fraction are right for all 64 primes
+        fcvtzu x10, d1, #32
+        str w10, [x12], #-4              // (the low 32 bits: the fraction)
+        tbnz x12, #10, 1b                // (until below K[0]: KT is 0x400 mod 0x800)
 .if TEST
         ret
 .endif
@@ -60,7 +60,8 @@ setup:  bl sboxinit                      // AES's S-box (v16-v31),
 // divided as k15 divides it for one processor, and zeroed: all that is in it starts as zero.
 //   HSP     n handshake buffers of 1 << HS_SHIFT bytes: n the largest power of two that
 //           the space holds 2^17 bytes for each of (so they get 1/32 of it or less, if
-//           HS_SHIFT is 12), 2^15 at most (C_HS is a word); HSMASK = n - 1
+//           HS_SHIFT is 12), below 2^15 (as C_HS, a word, needs: the space lies below
+//           4 GiB); HSMASK = n - 1
 //   OOBASE  n places of 2 KiB for early segments
 //   TMF     4 n SYNs of late, 128 bytes each; TMMASK = 4 n - 1
 //   TMT     the times they came, a dword each
@@ -76,11 +77,10 @@ setup:  bl sboxinit                      // AES's S-box (v16-v31),
         csel x1, x1, x3, lo
   .endif
 .endm
-tables: mov w2, #1 << 18                 // w2 = 4 n: halved until n x 2^17 bytes fit
-1:      lsr w2, w2, #1
-        add x1, x20, x2, lsl #15
-        cmp x1, x21
-        b.hi 1b
+tables: sub x1, x21, x20                 // x2 = 4 n: the space's top bit >> 15 (n x 2^17
+        clz x1, x1                       // bytes fit, and twice as many would not)
+        mov x2, #1 << 48
+        lsr x2, x2, x1
         sub w1, w2, #1
         str w1, [x28, #TMMASK]
         lsr w1, w1, #2
@@ -127,25 +127,23 @@ tables: mov w2, #1 << 18                 // w2 = 4 n: halved until n x 2^17 byte
                                          // waits)
         // falls through
 
-// secrets: what every key schedule starts with, in SLOTS (where S_Z is zeros, as all of the
-// BSS was), and the key of `prf`, the keyed hash that places connections and makes cookies.
+// secrets: the key of `prf`, the keyed hash that places connections and makes cookies, and
+// what every key schedule starts with, in SLOTS (where S_Z is zeros, as all of the BSS was).
 // Clobbers x19, and what a call may.
 secrets:
+        add x0, x28, #HKS
+        mov x2, #22
+        bl rand                          // HKS = 22 x 64 random bits: `prf`'s eleven round keys
         add x19, x28, #SLOTS + 128 + S_Z
         add x0, x19, #S_EH - S_Z
-        mov x2, #0
-        bl sha256                        // S_EH = SHA-256("")
+        bl sha256                        // S_EH = SHA-256("") (x2 = 0: `rand` leaves it so)
         mov x1, x19
-        mov x2, #32
-        bl hmac                          // S_ES = HMAC(0, 0): the early secret of no PSK
+        bl hm32                          // S_ES = HMAC(0, 0): the early secret of no PSK
         add x1, x27, #L_DER - robase
         sub x3, x0, #S_ES + 32 - S_EH
         sub x19, x0, #32
         add x0, x0, #S_D1 - S_ES - 32
         bl expand                        // S_D1 = what the handshake secret is derived from
-        add x0, x28, #HKS
-        mov x2, #22
-        bl rand                          // HKS = 22 x 64 random bits: `prf`'s eleven round keys
 .if TEST
         ret x23
 .endif
