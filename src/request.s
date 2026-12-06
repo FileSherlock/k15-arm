@@ -19,8 +19,8 @@
 // connection. cs: that can't be yet, because the client has not acknowledged all of the
 // response before: the record is then to be taken as not arrived (nothing has changed);
 // cc: done with it. C_ST is not 0 (`tcp` gives a connection's records to `handshake` until
-// it is). Keeps x0-x3 (`tcp` counts on them) and x19-x23; clobbers x4-x17, v0-v7, v12-v15
-// and the other flags.
+// it is). Keeps x0-x3 (`tcp` counts on them) and x19-x23; clobbers x4-x17, v0-v15 and the
+// other flags.
 record: stp x19, x30, [sp, #-48]!
         stp x0, x1, [sp, #16]
         stp x2, x3, [sp, #32]

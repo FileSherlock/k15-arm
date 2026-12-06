@@ -102,7 +102,19 @@ def test_sha():
                want=hkdf(k, L, text, b""), name="expand0 " + lab)
     r.call("keys", out, s={19: r.data(k)}, dump=(out, 64),
            want=hkdf(k, 16, b"key", b"") + hkdf(k, 12, b"iv", b""), name="keys")
-    return r.run()
+    look = []                            # copy: eight bytes at a time, then one; nothing around
+    for n in list(range(41)) + [64, 100]:    # it touched; x0, x1 moved on, x2 = 0, x3, x4 kept
+        sa, da, m = n % 8, 3 * n % 8, os.urandom(n)
+        src, dst, keep = r.data(bytes(sa) + m), r.data(b"\xa5" * (n + 16)), r.space(32)
+        look.append((r.call("tkeep", dst + da, src + sa, n, 0x33, 0x44, 0, keep, sym("copy"), dump=(dst, n + 16),
+                            want=b"\xa5" * da + m + b"\xa5" * (16 - da), name="copy %d" % n), dst + da + n, n))
+        r.call("tnop", dump=(keep, 32), want=struct.pack("<4Q", src + sa + n, 0, 0x33, 0x44), name="copy keeps %d" % n)
+    bad = r.run()
+    for i, end, n in look:
+        if r.res[i][0] != end:
+            bad += 1
+            print("FAIL copy %d: x0 = %x for %x" % (n, r.res[i][0], end))
+    return bad
 
 def test_setup():
     """`tables`: the table space divided as k15's start.asm divides it for one processor (the

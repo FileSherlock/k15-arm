@@ -134,8 +134,10 @@
 .equ KA,       0x0440           // 112B: application traffic keys (server + client)
 .equ CVB,      0x04b0           // 144B: CertificateVerify signing buffer
 .equ HKO,      0x0540           // 16B:  `prf` output
-.equ GX,       0x0550           // 16B:  GHASH: the block being multiplied (16 past a multiple of 32: `gh1`)
+.equ GX,       0x0550           // 16B:  GHASH: the block being multiplied (`gh1`)
 .equ RK,       0x0650           // 176B: 11 AES-128 round keys (they end where bit 8 turns 1: `aesr`)
+.equ GT,       0x0700           // 256B: GHASH: H x^8k for k = 0..15 (bit 8 of the address is 1 in it: `gh1`)
+.equ WK,       GT               // 256B: SHA-256: W + K for a block (`shablk`, never while `seal` needs GT)
 .equ REGS,     0x0800           // 512B: curve VM 16 x 32B registers (V_...: tools/ecgen.py)
 .equ R_X,      REGS + 6 * 32    // 32B:  the shared secret after `xdh`; r after `sign`
 .equ R_Y,      REGS + 7 * 32    // 32B:  s after `sign`
@@ -166,9 +168,9 @@
 .equ Q_BUF,    0x80000          // N x 2 KiB: frame i at Q_BUF + 2048 i, and in front of
 .equ Q_HDR,    12               //   it the 12 bytes of the device's header
 .equ DBG,      0x0e80           // 32B:  optional debug counters
-.equ ZERO,     0x0ee0           // 32B:  zeros, never written: round keys for one last round (`seal`)
-.if (RK + 176) & 0x1ff != 0x100 || (HKS + 176) & 0x1ff != 0x100 || (ZERO + 32) & 0x1ff != 0x100 || GX & 0x1f != 0x10
-  .error "RK, HKS and ZERO end at an odd multiple of 256, GX is 16 past a multiple of 32 (aesgcm.s)"
+.equ ZERO,     0x0ee0           // 32B:  zeros, never written: the last 16 a round key of 0 (`aess`)
+.if (RK + 176) & 0x1ff != 0x100 || (HKS + 176) & 0x1ff != 0x100 || (ZERO + 32) & 0x1ff != 0x100 || GT & 0x1ff != 0x100
+  .error "RK, HKS and ZERO end at an odd multiple of 256, GT starts at one (aesgcm.s)"
 .endif
 .equ SHARED,   0x0f00           // 64B:  what the processors share (x26), in the first one's BSS
 
@@ -286,7 +288,8 @@
 .balign 8
 .globl robase
 robase:
-SR:     .byte 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11      // AES ShiftRows, for `tbl` (`aesr`)
+SR:     .byte 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11      // AES ShiftRows, for `tbl` (`aesr`),
+        .byte 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12      // and each column's bytes one further on
 
 L_DER:  .byte 32, 7;  .ascii "derived"
 L_SHTS: .byte 32, 12; .ascii "s hs traffic"
