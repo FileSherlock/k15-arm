@@ -12,8 +12,8 @@ run it already, REGS is the regs.inc it wrote (NASM's syntax), and it is not run
 
 What is this port's own (src/curves.s reads it):
   - a program is run where it is, 2 bytes an operation: a << 4 | b, then op << 4 | dst;
-    op = the rows of the product (4; 1 where a has one limb; 3 for a square) | 8 to
-    subtract or to square; 0 = add. A zero byte ends a program.
+    op = 4 for a product (| 1 where a has one limb), else 0 to add and 8
+    to subtract; | 2 on the last operation of a program.
   - the registers' order (REGS below), so that what is copied or swapped as one lies together
   - the ladder's step is a program like any other; the inversion mod 2^255 - 19 is three
     programs (5 bits of the exponent at a time); the programs of `stock`, `binv` and
@@ -37,19 +37,15 @@ import ec  # noqa: E402
 # nonce. D C X Y Z: read as one from regs.inc.
 REGS = "E0 E1 E2 ZERO D C X Y Z T T0 T1 T2 T3 ONE A24".split()
 REG = {n: i for i, n in enumerate(REGS)}
-ADD, SUB, MUL, MUL1, SQR = 0, 8, 4, 1, 11
+ADD, SUB, MUL, MUL1, END = 0, 8, 4, 5, 2
 
 
 def op2(dst, a, op, b):
-    if op == MUL and a == b:
-        op = SQR
-    assert a << 4 | b, "a zero byte ends a program"
-    assert op != SQR or a == b
     return bytes([a << 4 | b, op << 4 | dst])
 
 
 def asm(text):
-    """'DST = A op B' lines -> the operations' bytes (no zero byte behind them). A register
+    """'DST = A op B' lines -> the operations' bytes (the last one not marked END). A register
     is a name, or rN: number N from wherever the base is (`binv`, `stock`)."""
     def reg(s):
         return int(s[1:]) if re.fullmatch(r"r\d+", s) else REG[s]
@@ -61,7 +57,7 @@ def asm(text):
 
 
 def port(prog):
-    """A program of ec.py, in this port's encoding (no zero byte behind it)."""
+    """A program of ec.py, in this port's encoding (the last operation not marked END)."""
     o = b""
     for i in range(0, len(prog) - 1, 2):
         b, a, dst, op = prog[i] & 15, prog[i] >> 4, prog[i + 1] & 15, prog[i + 1] >> 4
@@ -95,15 +91,16 @@ def exponent():
         code = asm(prog)
         for i in range(0, len(code), 2):
             a, b, dst, op = code[i] >> 4, code[i] & 15, code[i + 1] & 15, code[i + 1] >> 4
-            assert all(REG["T0"] <= r <= REG["T3"] for r in (a, b, dst)) and op in (MUL, SQR)
+            assert all(REG["T0"] <= r <= REG["T3"] for r in (a, b, dst)) and op == MUL
             e[dst] = e[a] + e[b]
     return e[REG["T1"]]
 
 
 assert exponent() == ec.P25519 - 2
 
-# name, bytes, ended by a zero byte? (if not, the next one is run on from it), in the image's
-# order. src/curves.s finds some where `vm` left off (BEHIND, below) and two by a distance.
+# name, bytes, ended (its last operation marked END)? (if not, the next one is run on from
+# it), in the image's order. src/curves.s finds some where `vm` left off (BEHIND, below) and
+# two by a distance.
 LAYOUT = [
     ("ISTEP", asm(ISTEP), 1),
     ("ISMUL", asm(ISMUL), 1),
@@ -114,9 +111,10 @@ LAYOUT = [
     # raw (ec.py's FIN256); then Y = s (its SIGN; E0 = the hash, D = d R).
     ("FIN", asm("T0 = T2 * T2\nT0 = T1 * T0\nX = ONE 1* T0"), 1),
     ("SIGN", asm("T0 = X * D\nT0 = T0 + E0\nT0 = T0 * T3\nY = ONE 1* T0"), 1),
-    # the registers' base is elsewhere for these two and BBW (src/curves.s says where):
+    ("ZT", asm("T0 = Z + ZERO\nT1 = Z + ZERO"), 1),  # boot: what `inv` is to invert
+    # the registers' base is elsewhere for these two and BFW (src/curves.s says where):
+    ("BBW", asm("r0 = r5 * r0\nr1 = r5 * r1"), 1),  # `binv`: a number's inverse, and that of the product before it
     ("FILLK", asm("r7 = r0 - r10"), 1),             # `stock`, from T: KD = k - KOFFV (mod n)
-    ("BFW", asm("r4 = r0 * r1"), 1),                # `binv`: the product so far
     ("MADD256", port(P["MADD256"]), 1),             # 64 bytes behind MADDED (`comb`)
     ("ISQ", asm("T0 = T0 * T0"), 1),
     ("IMUL", asm("T1 = T1 * T0"), 1),
@@ -131,16 +129,14 @@ LAYOUT = [
     ("STEP25519", port(ec.STEP25519), 1),
     ("XPRE", port(P["XPRE"]), 1),
     ("XPOST", port(P["XPOST"]), 1),
-    ("ZT", asm("T0 = Z + ZERO\nT1 = Z + ZERO"), 1),  # boot: what `inv` is to invert
-    ("BBW", asm("r0 = r5 * r0\nr1 = r5 * r1"), 1),  # `binv`: a number's inverse, and that of the product before it
+    ("BFW", asm("r4 = r0 * r1"), 1),                # `binv`: the product so far
 ]
 BEHIND = [("ISTEP", "ISMUL"), ("ISMUL", "TOPRE"), ("TOPRE", "MADDED"), ("MADDED", "KEYINIT"), ("FIN", "SIGN"),
           ("ISQ", "IMUL"), ("IMUL", "TOAFF"), ("TOAFF", "PFIRST"), ("STEP25519", "XPRE")]
 at, lines, image = {}, [], b""
 for name, code, end in LAYOUT:
-    assert all(code[::2])
     at[name] = len(image)
-    code += bytes(end)
+    code = code[:-1] + bytes([code[-1] | (END << 4 if end else 0)])
     image += code
     lines.append("X_%s: .byte %s" % (name, ",".join(map(str, code))))
 order = [name for name, _, _ in LAYOUT]
@@ -159,7 +155,6 @@ db = {n: bytes(map(int, v.split(","))) for n, v in db.items()}
 assert [len(db[n]) for n in ("REGC", "NLOW", "EDC")] == [64, 24, 128]
 num = lambda b: int.from_bytes(b, "little")
 le = lambda v: v.to_bytes(32, "little")
-assert db["NLOW"][16] & 3 == 3                      # (-1/n: `fmont` tells it from p's, which is 1, by bit 1)
 # In the order `ecinit` reads them. NLOW: what it can't compute of n (its low half, -1/n mod
 # 2^64). EDC: our key d, times R mod n, 2 d of edwards25519 and its base point (registers D,
 # C, X, Y). REGC: G of P-256, times R (X, Y).
@@ -181,7 +176,7 @@ os.makedirs(out, exist_ok=True)
 fd = os.open(out + "/regs.inc", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.fchmod(fd, 0o600)
 with os.fdopen(fd, "w") as f:
-    f.write("// generated by tools/ecgen.py (k15's tools/gen.py): SECRET (holds the private key)\n")
+    f.write("// generated by tools/ecgen.py (k15's tools/gen.py): SECRET (holds the private key)\n.balign 8\n")
     for n in ("NLOW", "EDC", "REGC"):
         f.write("%s: .byte %s\n" % (n, ",".join(map(str, db[n]))))
 with open(out + "/ec.inc", "w") as f:

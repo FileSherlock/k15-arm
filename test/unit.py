@@ -312,8 +312,9 @@ def k15ec():
 
 def vmprog(*ops):
     """A program for `vm`: (dst, a, op, b), registers as numbers, op one of + - * 1*."""
-    return b"".join(bytes([a << 4 | b, {"+": 0, "-": 8, "*": 11 if a == b else 4, "1*": 1}[op] << 4 | dst])
-                    for dst, a, op, b in ops) + b"\0"
+    p = b"".join(bytes([a << 4 | b, {"+": 0, "-": 8, "*": 4, "1*": 5}[op] << 4 | dst])
+                 for dst, a, op, b in ops)
+    return p[:-1] + bytes([p[-1] | 0x20])          # (the last one ends it)
 
 def x25519(k, u):
     """RFC 7748's X25519, on bytes."""

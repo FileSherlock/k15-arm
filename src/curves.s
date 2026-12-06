@@ -1,4 +1,4 @@
-// curves.s: `xdh`, `freeze`, `sign`, `rand`, `stock`, `binv`, `comb`, `vm` (`fmul`, `fsqr`,
+// curves.s: `xdh`, `freeze`, `sign`, `rand`, `stock`, `binv`, `comb`, `vm` (`fmul`,
 // `fas`), `inv`, `ecinit` — X25519 and ECDSA on P-256 (port of ../k15/src/curves.asm).
 //
 // Elliptic curves: 256-bit arithmetic mod m in four limbs of 64 bits, weakly reduced, in a
@@ -16,6 +16,9 @@
 // are never touched.
 .if (POOL & 0x3fff) | (TABE & 0x1ffff) | (TABP - TABE - 0x20000) | (NPOOL - 64) | (F_M - 32) | (FP256 - REGS - 512)
   .error "curves.s counts on where these are (`comb`, `stock`, `binv`, `inv`)"
+.endif
+.if ((FP256 | FN256) & 0x80) | (~F25519 & 0x80) | (FP256 & 0x20) | (~FN256 & 0x20)
+  .error "`fred`, `fmont` and `inv` tell the fields by bits 7 and 5 of where they are"
 .endif
 
 // xdh: our X25519 key share for the secret E (clamped as in RFC 7748: a multiple of 8, so
@@ -55,14 +58,19 @@ xdh:    mov x16, x30
         eor w6, w6, w6, lsr #1
         and w7, w22, #7
         lsr w6, w6, w7
-        tst w6, #1                       // ne: they change places
+        sbfx x6, x6, #0, #1              // all ones: they change places
+        dup v2.2d, x6
         add x7, x21, #V_X
-3:      ldr x8, [x7]
-        ldr x9, [x7, #64]
-        csel x10, x9, x8, ne
-        csel x9, x8, x9, ne
-        str x9, [x7, #64]
-        str x10, [x7], #8
+3:      ldp q0, q1, [x7]
+        ldp q3, q4, [x7, #64]
+        mov v5.16b, v0.16b
+        bit v0.16b, v3.16b, v2.16b
+        bit v3.16b, v5.16b, v2.16b
+        mov v5.16b, v1.16b
+        bit v1.16b, v4.16b, v2.16b
+        bit v4.16b, v5.16b, v2.16b
+        stp q3, q4, [x7, #64]
+        stp q0, q1, [x7], #32
         tbnz x7, #6, 3b                  // (X Y are the upper half of 128 bytes at a multiple of that)
         add x19, x27, #X_STEP25519 - robase
         bl vm
@@ -123,18 +131,21 @@ sign:   mov x16, x30
         str w23, [x28, #POOLN]
         add x1, x28, #POOL
         add x1, x1, x23, lsl #7
+        ld1 {v0.16b-v3.16b}, [x1], #64   // T1 = X of k G, T2 = 1 / Z, T3 = R^2 / k
+        ldp q4, q5, [x1]
         add x0, x21, #V_T1
-        mov x2, #96
-        bl copy                          // T1 = X of k G, T2 = 1 / Z, T3 = R^2 / k
+        st1 {v0.16b-v3.16b}, [x0], #64
+        stp q4, q5, [x0]
         add x20, x28, #FP256
         add x19, x27, #X_FIN - robase
         bl vm                            // X = r
         add x20, x20, #FSIZE             // mod n:
-        mov x2, #32
-3:      ldrb w6, [x22], #1               // E0 = the hash as a number
-        sub x2, x2, #1
-        strb w6, [x21, x2]
-        cbnz x2, 3b
+        ldp q0, q1, [x22]                // E0 = the hash as a number: its bytes the other
+        rev64 v0.16b, v0.16b             // way round
+        rev64 v1.16b, v1.16b
+        ext v0.16b, v0.16b, v0.16b, #8
+        ext v1.16b, v1.16b, v1.16b, #8
+        stp q1, q0, [x21]
         bl vm                            // SIGN (behind FIN): Y = s
         b ecout
 
@@ -255,6 +266,7 @@ binv:   mov x29, x30
 // time nor in what the cache holds. An entry is 128 bytes, of which 96 count; a table is
 // 128 KiB from a multiple of that, so where x23 is says which window it is at.
 comb:   mov x29, x30
+        movi v1.16b, #0xff
 1:      ldr x6, [x20, #F_INV]            // 0: edwards25519, 1: P-256
         add x19, x27, #X_MADDED - robase
         add x19, x19, x6, lsl #6         // (MADD256 is 64 bytes on)
@@ -264,7 +276,6 @@ comb:   mov x29, x30
         lsr x3, x3, x8
         and w3, w3, #15
         dup v0.4s, w3                    // how many entries until the one wanted
-        movi v1.16b, #0xff
 2:      cmeq v2.4s, v0.4s, #0
         add v0.4s, v0.4s, v1.4s
         ld1 {v3.16b-v6.16b}, [x23], #64
@@ -284,189 +295,194 @@ comb:   mov x29, x30
         b.ne 1b
         ret x29
 
+fmul1:  mov x9, xzr                      // (`fmul`, a factor of one limb: one row)
+        mov x10, xzr
+        mov x11, xzr
+        b fred
+
 // vm: run the program at x19 in the field at x20 on the registers at x21. x19 = behind the
-// program after; clobbers x0-x17, v0, v1 and the flags, and nothing else. A program is 2
-// bytes an operation, a << 4 | b, then op << 4 | dst; a zero byte ends it (tools/ecgen.py).
-// op is the rows of the product a b: 4, or 1 (a has one limb), or 3 | 8 (a is b: a square);
-// 0 is a + b and 8 is a - b.
-vmend:  ret x17
-vm:     mov x17, x30
-vmop:   ldrb w6, [x19], #1
-        cbz w6, vmend
-        ldrb w7, [x19], #1
-        and x0, x7, #15
+// program after; clobbers x0-x17 and the flags, and nothing else (its x30 waits on the
+// stack). A program is 2 bytes an operation, a << 4 | b, then op << 4 | dst (tools/ecgen.py):
+// op 4 is the product a b (| 1: a has one limb), else op is 0 for a + b and 8
+// for a - b; | 2 ends a program.
+vm:     str x30, [sp, #-16]!
+vmop:   ldrh w17, [x19], #2              // (w17: the operation, until the next)
+        ubfx x0, x17, #8, #4
         add x0, x21, x0, lsl #5          // dst
-        lsr w1, w6, #4
+        ubfx x1, x17, #4, #4
         add x1, x21, x1, lsl #5          // a
-        and x2, x6, #15
+        and x2, x17, #15
         add x2, x21, x2, lsl #5          // b
-        ubfx w4, w7, #4, #3
-        lsr w10, w7, #7
-        cbz w4, fas
+        tbz w17, #14, fas
         // falls through
 
 // fmul: the four limbs at x0 = those at x1 times those at x2 in the field at x20: mod 2^255
 // - 19, or divided by 2^256 mod M for the Montgomery fields; below 2^256 either way. The
-// product, eight limbs on the stack, is w4 rows (`frows`) of the limbs at x2 times one at
-// x1: 4; or 1, if the number at x1 has one limb; or, with x10 = 1, 3 rows that are a limb
-// shorter each time: the six products of two different limbs of a number, which `fsqr`
-// makes its square of.
-fmul:   movi v0.16b, #0
-        stp q0, q0, [sp, #-64]!
-        stp q0, q0, [sp, #32]
-        add x9, sp, #32
-        add x2, x2, #32
-        sub x3, x10, #4
-        mov x8, #0
-        bl frows
-        cbz x10, fred
+// product, eight limbs in x4-x11, is the four limbs at x2 (x12-x15) times each limb at x1,
+// a row a limb further up each time (`frow`): one row if the number at x1 has one limb (w17's
+// bit 12).
+// frow ai, s0-s3, d0-d4: d0-d4 = s0-s3 + ai times x12-x15 (clobbers x16; a dN may be sN,
+// or s(N-1), which the step before it has read).
+.macro frow ai, s0, s1, s2, s3, d0, d1, d2, d3, d4
+        mul x16, \ai, x12
+        adds \d0, \s0, x16
+        mul x16, \ai, x13
+        adcs \d1, \s1, x16
+        mul x16, \ai, x14
+        adcs \d2, \s2, x16
+        mul x16, \ai, x15
+        adcs \d3, \s3, x16
+        cset \d4, cs
+        umulh x16, \ai, x12
+        adds \d1, \d1, x16
+        umulh x16, \ai, x13
+        adcs \d2, \d2, x16
+        umulh x16, \ai, x14
+        adcs \d3, \d3, x16
+        umulh x16, \ai, x15
+        adc \d4, \d4, x16
+.endm
+fmul:   ldp x12, x13, [x2]
+        ldp x14, x15, [x2, #16]
+        ldp x10, x2, [x1]
+        mul x4, x10, x12                 // (the first row: the product alone)
+        umulh x5, x10, x12
+        mul x16, x10, x13
+        umulh x6, x10, x13
+        adds x5, x5, x16
+        mul x16, x10, x14
+        umulh x7, x10, x14
+        adcs x6, x6, x16
+        mul x16, x10, x15
+        umulh x8, x10, x15
+        adcs x7, x7, x16
+        adc x8, x8, xzr
+        tbnz w17, #12, fmul1
+        frow x2, x5, x6, x7, x8, x5, x6, x7, x8, x9
+        ldp x3, x2, [x1, #16]
+        frow x3, x6, x7, x8, x9, x6, x7, x8, x9, x10
+        frow x2, x7, x8, x9, x10, x7, x8, x9, x10, x11
         // falls through
 
-// fsqr: the square, of the six products: twice them, and the four squares added, two limbs
-// each from the lowest on.
-fsqr:   sub x1, x1, #24
-        mov x9, sp
-        adds x12, xzr, xzr               // (the limb below, and no carry)
-1:      ldr x11, [x1], #8
-        ldp x15, x16, [x9]
-        mul x14, x11, x11
-        umulh x11, x11, x11
-        extr x12, x15, x12, #63
-        extr x15, x16, x15, #63
-        adcs x14, x14, x12
-        adcs x11, x11, x15
-        mov x12, x16
-        stp x14, x11, [x9], #16
-        and x13, x1, #31                 // (a number lies at a multiple of 32)
-        cbnz x13, 1b
-        // falls through
-
-// fred: the eight limbs on the stack, reduced, to x0.
-fred:   ldr x8, [x20, #F_INV]
-        mov x3, #-4
-        add x9, sp, #32
-        cbnz x8, fmont
-        mov w11, #38                     // 2^255 - 19: what is above 2^256 counts 38 times
-        add x2, sp, #64                  // (a row: the high half times 38, to the low half),
-        mov w4, #1
-        bl frow
-        ldp x6, x7, [sp, #16]
-        ldp x4, x5, [sp], #64
-        mul x13, x13, x11                // and so does what that brought above it,
-        adds x4, x4, x13
+// fred: the eight limbs x4-x11, reduced, to x0.
+fred:   tbz x20, #7, fmont               // (F25519: the field with bit 7 set, at the top)
+        mov w1, #38                      // 2^255 - 19: what is above 2^256 counts 38 times,
+        mul x16, x8, x1
+        umulh x8, x8, x1
+        adds x4, x4, x16
+        mul x16, x9, x1
+        umulh x9, x9, x1
+        adcs x5, x5, x16
+        mul x16, x10, x1
+        umulh x10, x10, x1
+        adcs x6, x6, x16
+        mul x16, x11, x1
+        umulh x11, x11, x1
+        adcs x7, x7, x16
+        adc x11, x11, xzr
+        adds x5, x5, x8
+        adcs x6, x6, x9
+        adcs x7, x7, x10
+        adc x11, x11, xzr
+        mul x11, x11, x1                 // and so does what that brought above it (38 at most),
+        adds x4, x4, x11
         adcs x5, x5, xzr
         adcs x6, x6, xzr
         adcs x7, x7, xzr
-        b 4f                             // and the last carry (to a number that is small now)
+        csel x16, x1, xzr, cs            // and the last carry (the number below it is small
+        add x4, x4, x16                  // now: the lowest limb takes 38 more)
+        // falls through
+fput:   stp x4, x5, [x0]
+        stp x6, x7, [x0, #16]
+        tbz w17, #13, vmop
+        ldr x30, [sp], #16
+        ret
+
 // Montgomery: four times, the multiple of M that makes the lowest limb zero is added, and
 // that limb dropped. The four limbs stay below 2^256 after a round (they were, the multiple
 // is below 2^64 M, and 2^256 - M is more than 2^192), so the rounds are done on the low half
 // alone, and the high half is added at the end: below 2^256 + M.
-fmont:  ldp q0, q1, [sp, #32]
-        stp q0, q1, [x0]                 // (the high half waits where the result goes)
-        tbnz x8, #1, 2f                  // (-1/n has bit 1 set)
+fmont:  ldp x12, x13, [x20, #F_M]
+        ldp x14, x15, [x20, #F_M + 16]
+        mov x3, #-4
+        tbnz x20, #5, 2f                 // (FN256: bit 5 set)
         // p of P-256, where -1/M is 1: the multiple is the lowest limb's, m. M is 2^256 -
         // 2^224 + 2^192 + 2^96 - 1, so with the limb it cancels m M comes to m 2^32 from the
         // second limb on, m (1 - 2^32) from the fourth on and m above it: shifts, no
         // multiplication.
-        ldp x4, x5, [sp]
-        ldp x6, x7, [sp, #16]
-1:      mov x13, x4
-        lsr x11, x4, #32
-        adds x4, x5, x13, lsl #32
-        adcs x5, x6, x11
-        adcs x6, x7, x13
-        adc x7, x13, xzr
-        subs x6, x6, x13, lsl #32
-        sbc x7, x7, x11
+1:      mov x16, x4
+        lsr x2, x4, #32
+        adds x4, x5, x16, lsl #32
+        adcs x5, x6, x2
+        adcs x6, x7, x16
+        adc x7, x16, xzr
+        subs x6, x6, x16, lsl #32
+        sbc x7, x7, x2
         add x3, x3, #1
         cbnz x3, 1b
         b 3f
-2:      mov x1, sp                       // any other M: four rows of M, times the lowest limb
-        add x2, x20, #F_M + 32           // times -1/M, in the place of the high half
-        mov w4, #4
-        mov x10, #0
-        bl frows
-        ldp x4, x5, [sp, #32]
-        ldp x6, x7, [sp, #48]
-3:      add sp, sp, #64
-        ldp x11, x12, [x0]
-        ldp x13, x14, [x0, #16]
-        adds x4, x4, x11
-        adcs x5, x5, x12
-        adcs x6, x6, x13
-        adcs x7, x7, x14
-4:      bl ffix
-fput:   stp x4, x5, [x0]
-        stp x6, x7, [x0, #16]
-        b vmop
-
-// fas: the four limbs at x0 = those at x1 + those at x2 if x10 = 0, minus them if x10 = 1,
-// in the field at x20: weakly reduced, as its operands are. If the sum left 2^256, M is
-// taken off (`ffix`), and once more if that was not enough, which shows in the carry of
-// that correction (ec.py: it can take two). a - b is all of that for 2^256 - 1 - a and b,
-// taken from 2^256 - 1 again: what has left 2^256 there has gone below 0 here.
-fas:    ldp x4, x5, [x1]
-        ldp x6, x7, [x1, #16]
-        ldp x11, x12, [x2]
-        ldp x13, x14, [x2, #16]
-        neg x3, x10
-        eor x4, x4, x3
-        eor x5, x5, x3
-        eor x6, x6, x3
-        eor x7, x7, x3
-        adds x4, x4, x11
-        adcs x5, x5, x12
-        adcs x6, x6, x13
-        adcs x7, x7, x14
+2:      ldr x1, [x20, #F_INV]            // any other M: m is the lowest limb times -1/M, and
+4:      mul x2, x4, x1                   // a row of M times m, a limb down (the lowest limb's
+        frow x2, x4, x5, x6, x7, xzr, x4, x5, x6, x7  // sum is 0: only its carry counts)
+        add x3, x3, #1
+        cbnz x3, 4b
+3:      adds x4, x4, x8
+        adcs x5, x5, x9
+        adcs x6, x6, x10
+        adcs x7, x7, x11
         bl ffix
-        bl ffix
-        eor x4, x4, x3
-        eor x5, x5, x3
-        eor x6, x6, x3
-        eor x7, x7, x3
         b fput
 
-// ffix: if the carry is set, 2^256 - M of the field at x20 is added to x4-x7 (as M's limbs
-// the other way round, and the carry: 1 more), and the carry is that sum's; if it is clear,
-// nothing, and it stays clear. Clobbers x8, x11-x14.
-ffix:   csetm x8, cs
-        ldp x11, x12, [x20, #F_M]
-        ldp x13, x14, [x20, #F_M + 16]
-        bic x11, x8, x11
-        bic x12, x8, x12
-        bic x13, x8, x13
-        bic x14, x8, x14
-        adcs x4, x4, x11
-        adcs x5, x5, x12
-        adcs x6, x6, x13
-        adcs x7, x7, x14
-        ret
+// fas: the four limbs at x0 = those at x1 + those at x2, or minus them if bit 15 of w17 is
+// set, in the field at x20: weakly reduced, as its operands are. If the sum left 2^256, M is
+// taken off (`ffix`), and once more if that was not enough, which shows in the carry of
+// that correction (ec.py: it can take two); if the difference went below 0, M is added
+// (`ffixs`), and once more if that was not enough: if the sum did not leave 2^256.
+fas:    ldp x4, x5, [x1]
+        ldp x6, x7, [x1, #16]
+        ldp x8, x9, [x2]
+        ldp x10, x11, [x2, #16]
+        ldp x12, x13, [x20, #F_M]
+        ldp x14, x15, [x20, #F_M + 16]
+        tbnz w17, #15, 1f
+        adds x4, x4, x8
+        adcs x5, x5, x9
+        adcs x6, x6, x10
+        adcs x7, x7, x11
+        bl ffix
+        bl ffix
+        b fput
+1:      subs x4, x4, x8
+        sbcs x5, x5, x9
+        sbcs x6, x6, x10
+        sbcs x7, x7, x11
+        bl ffixs
+        bl ffixs
+        b fput
 
-// frows: w4 times: the limb at x1 (which moves on a limb), times x8 if that is not 0, times
-// the -x3 limbs that end at x2, is added to the limbs that end at x9, and what that carries
-// is put behind them; then x9 moves on a limb, and x3 by x10. x11 = the last multiplier,
-// x13 = the last carry; clobbers x12, x14-x16, w4 = 0. (frow: one row, w4 = 1, of x11.)
-frows:  ldr x11, [x1], #8
-        cbz x8, frow
-        mul x11, x11, x8
-frow:   mov x12, x3
-        adds x13, xzr, xzr
-2:      ldr x14, [x2, x12, lsl #3]
-        ldr x15, [x9, x12, lsl #3]
-        mul x16, x14, x11
-        umulh x14, x14, x11
-        adcs x16, x16, x13
-        adc x13, x14, xzr
-        adds x16, x16, x15
-        str x16, [x9, x12, lsl #3]
-        add x12, x12, #1
-        cbnz x12, 2b
-        adc x13, x13, xzr
-        str x13, [x9], #8
-        add x3, x3, x10
-        sub w4, w4, #1
-        cbnz w4, frows
+// ffix: if the carry is set, 2^256 - M (x12-x15 = M) is added to x4-x7 (as M's limbs the
+// other way round, and the carry: 1 more), and the carry is that sum's; if it is clear,
+// nothing, and it stays clear. Clobbers x8-x11.
+ffix:   csinv x8, xzr, x12, cc
+        csinv x9, xzr, x13, cc
+        csinv x10, xzr, x14, cc
+        csinv x11, xzr, x15, cc
+        adcs x4, x4, x8
+        adcs x5, x5, x9
+        adcs x6, x6, x10
+        adcs x7, x7, x11
+        ret
+// ffixs: if the carry is clear (a borrow), M is added to x4-x7 (as M's limbs the other way
+// round taken off, and the borrow: 1 more), and the carry is that sum's; if it is set,
+// nothing, and it stays set. Clobbers x8-x11.
+ffixs:  csinv x8, xzr, x12, cs
+        csinv x9, xzr, x13, cs
+        csinv x10, xzr, x14, cs
+        csinv x11, xzr, x15, cs
+        sbcs x4, x4, x8
+        sbcs x5, x5, x9
+        sbcs x6, x6, x10
+        sbcs x7, x7, x11
         ret
 
 // inv: T1 = T0 ^ (m - 2) in the field at x20: the inverse, or for a Montgomery field R^2 /
@@ -479,10 +495,9 @@ frow:   mov x12, x3
 // T1 T3 (ISMUL, behind ISTEP): the bits that are read there are all set.
 // x19 = behind IMUL or ISMUL after, where the program lies that makes a table entry.
 inv:    stp x23, x30, [sp, #-16]!
-        ldr x6, [x20, #F_INV]
         mov w23, #257
         add x22, x27, #X_ISQ - robase
-        cbnz x6, 1f
+        tbz x20, #7, 1f
         add x19, x27, #X_IPRE - robase
         bl vm                            // T1 = x^11, T3 = x^31
         mov w23, #512 - 50
