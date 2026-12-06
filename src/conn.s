@@ -1,5 +1,6 @@
-// conn.s: `find`, `hold`, `own`, `ckx` (and `prf`) — the tables of connections, the keyed hash
-// that places them, and the SYN cookie (port of ../k15/src/conn.asm; IPv4 only: no `prf6`).
+// conn.s: `find`, `hold`, `own`, `key`, `ckx` (and `prf`) — the tables of connections, the
+// keyed hash that places them, and the SYN cookie (port of ../k15/src/conn.asm; IPv4 only:
+// no `prf6`).
 //
 // In this file: x24 = a slot, x25 = FR. Nothing here touches x0-x3 (`prf` reads x1).
 
@@ -42,11 +43,8 @@ find:   mov x17, x30
         ldp x10, x11, [x28, #TT]         // or the one for TLS
         mov w5, #TSLOT * BUCKET
 1:      fmov x12, d0                     // the hash's first two words
-        ldur w6, [x25, #P_IP]            // x6 = the client's address and port, as a slot
-        ldrh w7, [x25, #P_PORTS]         // has them (`own`), << 16
-        lsl x6, x6, #16
-        orr x6, x6, x7, lsl #48
-        ldrb w8, [x28, #NOW]
+        bl key                           // x6 = the client's address and port, as a slot has
+        ldrb w8, [x28, #NOW]             // them, << 16
         adds w8, w8, #2                  // (cc, as below: for a slot that is the one sought)
         mov w14, #254 - IDLE             // w14 = the best rank so far,
         mov x13, #0                      // x13 = the slot that has it
@@ -86,18 +84,21 @@ find:   mov x17, x30
 // connection's. (One processor, for now: the byte is read and written in two steps. With
 // more, they are one: `ldaxrb`/`stlxrb` on C_AGE, where x86 has `xchg`.)
 // own: only that look: eq if the slot at x24 is the connection's whose packet is in FR.
-// x9 = the slot's first eight bytes, as that look saw them. (And cc, always: `find`.)
-// Both keep x0-x3 and x5 (and x8, x10 up); clobber x6, x7, x9 (`hold`: and w4).
+// x9 = the slot's first eight bytes, as that look saw them. (And cc, always.)
+// key: the same for the eight bytes x9; x6 = the client's address and port, as a slot has
+// them, << 16 (`find`).
+// All three keep x0-x3 and x5 (and x8, x10 up); clobber x6, x7, x9 (`hold`: and w4).
 hold:   ldrb w6, [x28, #NOW]
         ldrb w4, [x24, #C_AGE]
         strb w6, [x24, #C_AGE]
         // falls through
 own:    ldr x9, [x24]
-        ldur w6, [x25, #P_IP]
+key:    ldur w6, [x25, #P_IP]
         ldrh w7, [x25, #P_PORTS]
-        orr x6, x6, x7, lsl #32          // the client's address and port, as a slot has them
-        eor x6, x6, x9
-        tst x6, #0xffffffffffff          // (not its flags, nor C_AGE)
+        lsl x6, x6, #16
+        orr x6, x6, x7, lsl #48
+        eor x7, x6, x9, lsl #16          // (not its flags, nor C_AGE)
+        tst x7, x7
         ret
 
 // prf: v0 = a keyed hash of the client's address and ports and ours (twelve bytes of the

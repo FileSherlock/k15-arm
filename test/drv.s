@@ -310,7 +310,7 @@ tpick:  str x30, [sp, #-16]!
 // `vtxkick`, and these stand in their place). Where a test has put a place for frames at
 // TXV: `txbuf`: x19 = the next frame's place: 8 bytes past where the qword at TXV points.
 // `txgo`: the frame's length goes into those 8 bytes, and the next frame's place is 2 KiB
-// on. Both leave junk in x0-x17 and the flags (more than the real ones may). Where the
+// on. All three leave junk in x16, x17 and the flags (what the real ones may). Where the
 // qword at TXV is 0: the real ones (`tnic`).
 .equ TXV, 0x41f00000
 txbuf:  movz x16, #TXV >> 16, lsl #16
@@ -328,10 +328,9 @@ txgo:   movz x16, #TXV >> 16, lsl #16
 txkick: movz x16, #TXV >> 16, lsl #16
         ldr x17, [x16]
         cbz x17, vtxkick
-tjunk:  .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17
-        mov x\n, #0x5555555555555555
-        .endr
-        cmn x0, x0
+tjunk:  mov x16, #0x5555555555555555
+        mov x17, x16
+        cmn x16, x16
         ret
 // For test_conn and test_timer. tcon: the routine x7 with x0-x4 and x19-x24 as they are; then
 // x0-x4 and x24 as it left them go to the 48 bytes at x6 (its flags are the call's).
@@ -360,8 +359,8 @@ tpatch: sub x1, x1, x0
         ret
 // The mocks note what they see in the 32 bytes at DBG, and leave x0-x17 as no caller can
 // have wanted them:
-//   +0 what `msm` says (0: cc, else cs)   +1 calls of `mtx`, +2 TQTRY and +3 P_EV at the last
-//   +4 calls of `mrst`                    +5 calls of `msums`, +6 TTRY at the last
+//   +0 what `msm` says (0: cc, else cs)   +1 calls of `mtx`, +2 FR's T_VAIN, +3 P_EV at the last
+//   +4 calls of `mrst`                    +5 calls of `msums`, +6 RXLEN's third byte at the last
 //   +7 what `mtx` does: 2: the slot is free after it, 1: it ends in `tarm`
 //      (a slot that is free after a mock: no address, and C_AGE = 0xa5, as if it had gone on)
 //   +8 x2 (a dword) and +12 RXLEN at the last `msums`
@@ -386,7 +385,7 @@ mtx:    add x0, x28, #DBG
         ldrb w1, [x0, #1]
         add w1, w1, #1
         strb w1, [x0, #1]
-        ldrb w1, [x28, #TQTRY]
+        ldrb w1, [x25, #T_VAIN]
         strb w1, [x0, #2]
         ldrb w1, [x25, #P_EV]
         strb w1, [x0, #3]
@@ -414,7 +413,7 @@ msums:  add x0, x28, #DBG
         ldrb w1, [x0, #5]
         add w1, w1, #1
         strb w1, [x0, #5]
-        ldrb w1, [x28, #TTRY]
+        ldrb w1, [x28, #RXLEN + 2]
         strb w1, [x0, #6]
         str w2, [x0, #8]
         ldr w1, [x28, #RXLEN]

@@ -85,7 +85,7 @@ for k in range(3): counted("tidle", "tidle")                 # a tick's look at 
 U.poke(r, U.bss("TNOW"), struct.pack("<I", 1000))
 U.poke(r, U.bss("TQH"), struct.pack("<II", 0, 1))            # one connection waits, and is not due yet
 ent = bytearray(os.urandom(64))
-ent[U.sym("T_TIME"):U.sym("T_TIME") + 4], ent[U.sym("T_RTO")], ent[U.sym("T_TRY")] = struct.pack("<I", 1000), 255, 0
+ent[U.sym("T_TIME"):U.sym("T_TIME") + 4], ent[U.sym("T_RTO")], ent[U.sym("T_VAIN")] = struct.pack("<I", 1000), 255, 0
 U.poke(r, env["TQB"], bytes(ent))
 for k in range(3): counted("tqrun (back)", "tqrun")          # (to the back of the queue)
 sl = r.data(U.slot(FL2=0))

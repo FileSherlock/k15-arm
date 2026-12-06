@@ -79,12 +79,10 @@
 
 // --- Per-processor BSS offsets (relative to x28) ---
 // Scalars at 0x00..0xff: single-instruction ldrb/ldrh/ldr/ldp/stp off x28.
-.equ RXLEN,    0x00             // dword: length of frame in FR
+.equ RXLEN,    0x00             // dword: length of frame in FR (bits 16 up: which time `tidle` answers a SYN again)
 .equ HSNEXT,   0x04             // dword: handshake buffers scanned (`hsnew`)
 .equ NOW,      0x08             // byte:  time in 64 s units (C_AGE)
 .equ TXK,      0x09             // byte:  1 = queued frames need kick
-.equ TTRY,     0x0a             // byte:  which time the SYN in hand is answered again (0: a client's own packet)
-.equ TQTRY,    0x0b             // byte:  consecutive RTO resends
 .equ CPUN,     0x0c             // dword: processor index (0..3)
 .equ TT,       0x10             // 16B:   TLS connection table (qword addr, qword buckets)
 .equ PT,       0x20             // 16B:   port 80 table (qword addr, qword buckets)
@@ -217,6 +215,7 @@
 
 // Timer queue entry (`tarm`)
 .equ T_RTO,     0
+.equ T_VAIN,    22             // byte: sent to in vain, so often in a row (timer.s)
 .equ T_TIME,    38
 .equ T_ACK,     42
 .equ T_TRY,     46

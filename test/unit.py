@@ -1062,7 +1062,7 @@ def test_tls():
 # ---- seg.s, send.s, request.s ---------------------------------------------------------------
 N_, Z_, C_, V_ = 8, 4, 2, 1              # the flags, as `Run.res` has them
 TXV = 0x41f00000                         # test/drv.s: where the frames a routine sends go
-JUNK = 0x5555555555555555                # what its `txbuf` and `txgo` leave in x0-x17
+JUNK = 0x5555555555555555                # what its `txbuf` and `txgo` leave in x16, x17
 KEEP = {19: 0x1919, 20: 0x2020, 21: 0x2121, 22: 0x2222}   # x19-x22 before a call, and after it
 u32 = lambda x: x & 0xffffffff
 
@@ -1076,10 +1076,10 @@ def regs(r, fn, *x, s={}, **kw):
 def reg(r, j):
     v = struct.unpack("<11Q", r.res[j][2])
     return dict(zip(list(range(7)) + [19, 20, 21, 22], v))
-def kept(r, j, s={}):
-    """x19-x22 as the test gave them (s: those it gave otherwise)?"""
+def kept(r, j, s={}, but=()):
+    """x19-x22 as the test gave them (s: those it gave otherwise; but: those it may change)?"""
     v = reg(r, j)
-    return all(v[n] == s.get(n, KEEP[n]) for n in KEEP)
+    return all(v[n] == s.get(n, KEEP[n]) for n in KEEP if n not in but)
 def poke(r, at, b):
     """b into memory at `at`, when the calls get there."""
     r.call("copy", at, r.data(b), len(b), name="poke")
@@ -1175,9 +1175,9 @@ def test_seg():
         fr, data = came(), synopt[:n] if flags & 2 else rnd(n)
         seq, ack = struct.unpack("<II", rnd(8))
         src = ro("SYNOPT") if flags & 2 else r.data(data + rnd(8))
-        i, j, k = sends(r, "tcp_seg", hi(ack), src, n, hi(seq), hi(flags), s={24: 0x24})
+        i, j, k = sends(r, "tcp_seg", ack, src, n, hi(seq), hi(flags), s={24: 0x24})   # (ack: 32 bits, as w0)
         checks.append(lambda j=j, k=k, a=(fr, seq, ack, flags, data, flags & 2 != 0), n=n, flags=flags: (
-            len(sent(r, k)) == 1 and frame(*sent(r, k)[0], *a) and kept(r, j)
+            len(sent(r, k)) == 1 and frame(*sent(r, k)[0], *a) and kept(r, j, but=(19,))
             or fail("tcp_seg: %d bytes, flags %x" % (n, flags))))
     # tcp_send: the same, cut into the client's segments; who waits for an ack (F_DEFER)
     MSS = struct.unpack("<4H", open(build + "/kernel8.img", "rb").read()[ro("MSSTAB") - LOAD - 0x80000:][:8])
@@ -1195,7 +1195,7 @@ def test_seg():
                 want = [(fr, seq + o * mss, ack, flags if o == len(cut) - 1 else 0x10, c) for o, c in enumerate(cut)]
                 checks.append(lambda j=j, k=k, g=g, want=want, flg=flg, t=(mss, n, flags, defer): (
                     len(sent(r, k)) == len(want) and all(frame(*f, *w) for f, w in zip(sent(r, k), want))
-                    and r.res[g][2][0] == flg and kept(r, j) or fail("tcp_send: mss %d, %d bytes, flags %x, F_DEFER %d" % t)))
+                    and r.res[g][2][0] == flg and kept(r, j, but=(19,)) or fail("tcp_send: mss %d, %d bytes, flags %x, F_DEFER %d" % t)))
     # respond: port 80's page, and nothing else touched
     p80, buf, can = open(build + "/page80.bin", "rb").read(), r.data(b"\xa5" * 16384), [0x1111 * k for k in range(1, 7)]
     assert len(p80) == sym("P80_LEN") and len(p80) < 16000
@@ -1226,7 +1226,7 @@ def test_seg():
         k = r.call("tnop", dump=(at, 2048), want=bytes(p), name="oohold %d: the place" % t)
         checks.append(lambda t=t, e=e, je=je, i=i, j=j, at=at, own=own: (
             reg(r, je)[3] == at and bool(r.res[e][1] & Z_) == own and [reg(r, je)[x] for x in (0, 1, 2)] == [0xaaaa, 0xbbbb, 0xcccc]
-            and (reg(r, j)[0], reg(r, j)[4]) == (0xaaaa, 0xbbbb) and kept(r, j) and kept(r, je) or fail("oohold %d" % t)))
+            and reg(r, j)[4] == 0xbbbb and kept(r, j) and kept(r, je) or fail("oohold %d" % t)))
     # hsbuf, hsnew: four handshake buffers and the slots that own them (seg.asm, for one processor)
     HS, C_HS = sym("HS_SHIFT"), sym("C_HS")
     hs, sl, nxt = r.data(rnd(4 << HS)), r.data(bytes(8 * 128)), 0xfffffffe
@@ -1337,7 +1337,7 @@ def send_segs(r, checks, fail, sb, tab):   # (a run of its own: so many calls)
         r.call("tnop", dump=(sl, 128), want=bytes(b), name=name + ": the slot")
         r.call("tnop", dump=(bss("FR_OFF", P_EV), 1), want=bytes([ev]), name=name + ": P_EV")
         checks.append(lambda: len(sent(r, k)) == len(want) and all(segment(mac, *f, *w) for f, w in zip(sent(r, k), want))
-                      and kept(r, j) or fail(name))
+                      and kept(r, j, but=(19,)) or fail(name))
         return len(want[0][4]) if want else 0
     again = lambda n, into, at, end: ((into, end, 0), (n - 1, at + n, 1), (into, at + n - 1, 1), (1, at + n + 1, 1),
                                       (into, at + n + 2**31, 0), (n - 1, at, 0))
@@ -1985,16 +1985,16 @@ class Tm:
         q[e:e + 64] = self.m["fr"][1][:64]
         q[e + sym("T_TIME"):e + sym("T_TIME") + 4] = self.get("TNOW").to_bytes(4, "little")
         q[e + sym("T_ACK"):e + sym("T_ACK") + 4] = s[sym("C_ACK"):sym("C_ACK") + 4]
-        q[e + sym("T_TRY"):e + sym("T_TRY") + 8] = (self.get("TQTRY", n=1) | sym("E_RTO") << 56).to_bytes(8, "little")
-        q[e + sym("T_RTO")] = s[sym("C_RTO")]    # (and behind T_TRY: no flags, P_WIN = 0, P_MORE = 0, P_EV = E_RTO)
+        q[e + sym("T_TRY"):e + sym("T_TRY") + 8] = (sym("E_RTO") << 56).to_bytes(8, "little")
+        q[e + sym("T_RTO")] = s[sym("C_RTO")]    # (T_VAIN as FR has it; from T_TRY: no flags, P_WIN = 0, P_MORE = 0, P_EV = E_RTO)
         self.set("TQT", qt + 1)
         s[sym("C_FL2")] |= sym("F_ARMED")
     def tnote(self):
-        n, t, fr = self.get("RXLEN"), self.get("TTRY", n=1) + 1, self.m["fr"][1]
-        if n > 120 or t & 4: return      # (which time the next one is: 1 to 3, and that is all)
+        n, t, fr = self.get("RXLEN", n=2), (self.get("RXLEN") + (1 << 16)) % (1 << 32), self.m["fr"][1]
+        if n > 120 or t >> 16 & 4: return   # (which time the next one is: 1 to 3, and that is all)
         p = int.from_bytes(self.hko[12:], "little") & self.mask
         self.set("tmt", self.get("TNOW") | 1, 4 * p)
-        self.m["tmf"][1][128 * p:128 * p + 8] = struct.pack("<II", n, t)
+        self.m["tmf"][1][128 * p:128 * p + 8] = struct.pack("<II", n, t)   # (t: RXLEN then)
         self.m["tmf"][1][128 * p + 8:128 * p + 8 + n] = fr[:n]
     def note(self, k, x, n=1):           # (what a mock notes; k = None: only that it was called)
         if k is not None: self.set("dbg", x, k, n)
@@ -2006,7 +2006,7 @@ class Tm:
         self.set("TQH", qh + 1)
         ent = bytes(q[self.entry(qh):self.entry(qh) + 64])
         waited = (self.get("TNOW") - u32(ent[38:42])) % (1 << 32)
-        if waited < 1 << 15 and waited < (ent[0] << 5 << (ent[46] & 31)) % (1 << 32):
+        if waited < 1 << 15 and waited < (ent[0] << 5 << (ent[sym("T_VAIN")] & 31)) % (1 << 32):
             self.set("TQT", qt + 1)      # not yet: to the back
             q[self.entry(qt):self.entry(qt) + 64] = ent
             return self.did("back")
@@ -2023,7 +2023,7 @@ class Tm:
             self.note(None, 0)           # `geom`
             self.did("has all")
             if (self.get("TXEND") + (s[FL2] >> 1 & 1)) % (1 << 32) != u32(s[ACK:ACK + 4]):
-                tries = fr[46] + 1
+                tries = fr[sym("T_VAIN")] + 1
                 if s[ACK:ACK + 4] != fr[42:46]: fr[EV], tries = 0, 0
                 self.path[-1] = "vain %d" % tries if tries else "moved"
                 if tries > 6:
@@ -2034,13 +2034,12 @@ class Tm:
                     s[0:4], s[7] = bytes(4), 0xa5
                     self.note(16, self.m["slot"][0], 8)
                 else:
-                    self.set("TQTRY", tries, n=1)                # `tcp_tx`
+                    fr[sym("T_VAIN")] = tries                    # `tcp_tx`
                     self.set("dbg", bytes([self.get("dbg", 1, 1) + 1 & 255, tries, fr[EV]]), 1)
                     self.set("dbg", self.m["slot"][0], 16, 8)
                     if self.get("dbg", 7, 1) & 2: s[0:4], s[7] = bytes(4), 0xa5; self.did("ended")   # (what `tcp_tx` may do)
                     if self.get("dbg", 7, 1) & 1: self.tarm(), self.did("armed again")
                     self.note(None, 0)
-                    self.set("TQTRY", 0, n=1)
         if bytes(s[:6]) == who: s[7] = old
     def tidle(self, now):
         self.set("TNOW", now)
@@ -2058,13 +2057,12 @@ class Tm:
         self.set("tmt", 0, 4 * p)
         e = bytes(self.m["tmf"][1][128 * p:128 * p + 128])
         n = int.from_bytes(e[:4], "little")                          # (its length, then which time: dwords)
-        self.set("RXLEN", n)
+        self.set("RXLEN", e[4:8])                                    # (and which time: `tnote`)
         fr[:n] = e[8:8 + n]
         fr[38:42], fr[42:46] = fr[38:42][::-1], fr[42:46][::-1]
-        self.set("dbg", bytes([self.get("dbg", 5, 1) + 1 & 255, e[4]]), 5)     # `tcp_sums`, with TTRY
+        self.set("dbg", bytes([self.get("dbg", 5, 1) + 1 & 255, e[6]]), 5)     # `tcp_sums`, with RXLEN
         self.set("dbg", fr[46] >> 2 & 0x3c, 8)
-        self.note(12, n, 4)
-        self.set("TTRY", 0, n=1)
+        self.note(12, e[4:8], 4)
 
 def timer_runs(r, t, client, queue, rnd):
     """tqrun: nobody waits; one that is not due goes to the back; one that is: its frame in
@@ -2087,7 +2085,8 @@ def timer_runs(r, t, client, queue, rnd):
         ack, fin, ent = rnd(4), rnd(1) & 1, bytearray(fr[:64])
         ent[sym("T_TIME"):sym("T_TIME") + 4] = struct.pack("<I", (now - wait) % (1 << 32))
         ent[sym("T_ACK"):sym("T_ACK") + 4] = struct.pack("<I", (ack + opt("tack", 0, 0, 0, 1, rnd(4))) % (1 << 32))
-        ent[sym("T_TRY"):sym("T_TRY") + 8] = (tries | sym("E_RTO") << 56).to_bytes(8, "little")   # (as `tarm` makes it)
+        ent[sym("T_TRY"):sym("T_TRY") + 8] = (sym("E_RTO") << 56).to_bytes(8, "little")   # (as `tarm` makes it)
+        ent[sym("T_VAIN")] = tries
         ent[sym("T_RTO")] = rto
         queue(opt("n", 0, 1, 1, 2, 3, t.mask, t.mask + 1), bytes(ent))
         slot = t.m["slot"][1]
@@ -2119,8 +2118,7 @@ def timer_syns(r, t, look, kept3, rnd):
         t.hko = os.urandom(16)
         poke(r, bss("HKO"), t.hko)
         t.put("fr", fr)
-        t.put("RXLEN", n)
-        t.put("TTRY", tries, n=1)
+        t.put("RXLEN", n | tries << 16)
         t.put("TNOW", now)
         kept3("tnote", name)
         t.tnote()
@@ -2136,10 +2134,10 @@ def timer_syns(r, t, look, kept3, rnd):
         times = [pick(0, 0, 0, 1, -1, -100, -511, -512, -600, 1 << 31, (1 << 31) + 513, rnd(4)) % M for _ in range(8)]
         if i < 8: times = [0] * 8
         t.put("tmt", struct.pack("<8I", *times), g)
-        t.put("tmf", b"".join(struct.pack("<II", 54 + rnd(1) % 67, 1 + rnd(1) % 3 | rnd(3) << 8) + syn()[:120] for _ in range(8)), g * 32)
+        place = lambda n: struct.pack("<II", n, n | (1 + rnd(1) % 3) << 16) + syn()[:120]   # (as `tnote` makes it)
+        t.put("tmf", b"".join(place(54 + rnd(1) % 67) for _ in range(8)), g * 32)
         t.put("THAND", hand)
         t.put("TLAST", pick(0, 7, rnd(4) | 1, rnd(4) | 1))
-        t.put("TTRY", 0, n=1)
         r.call("tidle", s={24: rnd(8)}, name="tidle %d" % i)
         t.tidle(0)
         t.check("tidle %d (%s)" % (i, t.path[-1]), ("b0", "b1", "tmt", "tmf", "fr", "dbg"))
@@ -2154,7 +2152,7 @@ def timer_syns(r, t, look, kept3, rnd):
         t.check("tidle after tnote %d" % i, ("b0", "b1", "tmt", "tmf", "fr", "dbg"))
         want = fr[:38] + fr[38:42][::-1] + fr[42:46][::-1] + fr[46:n]
         assert t.path[-1] == "answered" and bytes(t.m["fr"][1][:n]) == want and t.get("dbg", 6, 1) == (1, 1, 2, 3, 1, 1)[i]
-        assert t.get("dbg", 8) == (fr[46] >> 4) * 4 and t.get("dbg", 12) == n
+        assert t.get("dbg", 8) == (fr[46] >> 4) * 4 and t.get("dbg", 12) == n | (1, 1, 2, 3, 1, 1)[i] << 16
     assert all(t.path.count(w) >= 3 for w in ("none due", "one this tick", "answered")), t.path
 
 def timer_clock(env):
@@ -2206,8 +2204,8 @@ def timer_clock(env):
     n0, n1, when = r.res[early][2][5], r.res[late][2], (u32(last) - (u32(t0) | 1)) % M
     if n0 > 1 or n1[5] != 1 or when < 512 or when >> 31: fail("a SYN answered again %d times, %d ticks after it came" % (n1[5], when))
     want = fr[:38] + fr[38:42][::-1] + fr[42:46][::-1] + fr[46:74]
-    if r.res[back][2] != want or n1[6] != 1 or n1[8:16] != struct.pack("<II", 40, 74) or u32(place):
-        fail("the SYN did not come back as it was: TTRY %d, x2, RXLEN %s" % (n1[6], n1[8:16].hex()))
+    if r.res[back][2] != want or n1[6] != 1 or n1[8:16] != struct.pack("<II", 40, 74 | 1 << 16) or u32(place):
+        fail("the SYN did not come back as it was: which time %d, x2, RXLEN %s" % (n1[6], n1[8:16].hex()))
     return bad
 
 def test_timer():
@@ -2250,7 +2248,7 @@ def test_timer():
         client()                         # tarm: joins, unless the queue is full
         queue(n)
         t.put("TNOW", rnd(4))
-        t.put("TQTRY", rnd(1) % 7, n=1)
+        t.put("fr", bytes([rnd(1) % 7]), sym("T_VAIN"))   # (how often in vain: as FR has it)
         kept3("tarm", "tarm %d" % i)
         t.tarm()
         t.check("tarm %d, %d wait" % (i, n))

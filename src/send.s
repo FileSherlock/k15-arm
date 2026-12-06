@@ -69,7 +69,7 @@ geom:   ldrb w10, [x24, #C_FLG]
 // its place in the response gives it: the same record every time it is sent.
 // sendrun: more of the response goes out, from w4 = C_SND on: the same (the card does not
 // cut frames for us; `tcp` has seen that the client takes the next record).
-// Clobbers x0-x17 and the flags.
+// Clobbers x0-x17, x19 and the flags.
 sendseg:
 sendrun:
         ldr w13, [x28, #TXEND]
@@ -83,7 +83,7 @@ sendrun:
         msub w6, w3, w8, w6              // w6 = how far into it,
         add x0, x28, #OB                 // where it is sealed,
         add x6, x0, x6                   // and where in that we begin
-        stp x19, x30, [sp, #-32]!
+        stp x30, x13, [sp, #-32]!        // (x13 = TXEND)
         stp x4, x6, [sp, #16]
         ldr w2, [x28, #TXL]
         msub w2, w3, w9, w2              // The response's bytes from that record on:
@@ -96,10 +96,9 @@ sendrun:
         mov w4, #23                      // (what it holds: application data)
         bl seal                          // x0 = its end
         ldp x3, x1, [sp, #16]            // the sequence number; from here
-        ldp x19, x30, [sp], #32
+        ldp x30, x13, [sp], #32
         sub x2, x0, x1                   // so many bytes go,
         add w10, w3, w2                  // and up to here
-        ldr w13, [x28, #TXEND]
         ldrb w5, [x24, #C_FLG]
         mov w4, #0x10
         cmp w10, w13
@@ -119,7 +118,7 @@ sendrun:
         orr w9, w9, #E_SENT
         strb w9, [x25, #P_EV]
         mov w6, #0xffff                  // (one segment)
-        b segack                         // with what we acknowledge (w5 = C_FLG: `ackno`)
+        b segack                         // with what we acknowledge (`ackno`)
 4:      ldrb w5, [x24, #C_FLG]           // Behind them: nothing but our FIN can go
         mov w3, w13
         mov w2, #0
