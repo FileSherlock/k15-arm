@@ -29,6 +29,12 @@ for n in (1024, 16384):
     counted("seal %d" % n, "seal", big, m, n, 1, 23, s={19: kiv})
     counted("open %d" % n, "open", big, r.data(os.urandom(n + 16)), n, 1, s={19: kiv})
 counted("csum 1460", "csum", 0, r.data(os.urandom(1460)), 1460)
+# -- tcp: (more of tcp's entries here)
+# -- tls: (more of tls's entries here)
+# -- curves: (more of curves's entries here)
+# -- crypto: (more of crypto's entries here)
+# -- net: (more of net's entries here)
+# -- boot: (more of boot's entries here)
 cl = U.tls_client(curve="X25519")
 (t, rec), = U.records(U.tls_step(cl)[0])
 ch = rec[5:]
