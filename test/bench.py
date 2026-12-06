@@ -31,6 +31,15 @@ for n in (1024, 16384):
 counted("csum 1460", "csum", 0, r.data(os.urandom(1460)), 1460)
 # -- tcp: (more of tcp's entries here)
 # -- tls: (more of tls's entries here)
+sb, tab = U.site()
+get = (b"GET /index.html HTTP/1.1\r\nHost: k15\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101"
+       b" Firefox/128.0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language:"
+       b" en-US,en;q=0.5\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n\r\n")
+for _ in range(3):                       # (a browser's GET, to a slot that has sent all it had)
+    b = U.slot(AS=0, FLG=0, ST=5, SR=7)
+    b = U.slot(b, ACK=U.geom(tab, b)[4])
+    rec = U.tlsrec(b[U.sym("C_KIV") + 44:U.sym("C_KIV") + 88], 4, get)
+    counted("record GET", "record", 0, r.data(rec + bytes(32)), 0, len(rec), s={24: r.data(b)})
 # -- curves: (more of curves's entries here)
 # -- crypto: (more of crypto's entries here)
 kk = r.data(os.urandom(32))

@@ -1678,6 +1678,12 @@ def test_request():
         pat = bytes(random.choice(b"ab*:q") for _ in range(random.randint(1, 4)))
         hay = bytes(random.choice(b"aAbB*\n: q\0") for _ in range(random.randint(0, 24)))
         seek(pat, hay, random.choice((0, 10, 32, 97)), behind=bytes(random.choice(b"ab*:q") for _ in range(4)), bare=t & 1)
+    for n in range(48):                                          # (just where they can still begin, and just not)
+        assert seek(b"ab", b"x" * n + b"Ab", 10) == n + 2 and seek(b"ab", b"x" * n + b"a", 10, behind=b"b") is None
+    for t in range(200):                                         # (longer: across the 16 that `seek` looks at at once)
+        pat = bytes(random.choice(b"ab*:q") for _ in range(random.randint(1, 20)))
+        hay = bytes(random.choice(b"xyzab" if t & 2 else b"aAbB*\n: q\0") for _ in range(random.randint(0, 80)))
+        seek(pat, hay, random.choice((0, 10, 32, 97)), behind=pat[:random.randint(0, len(pat))] + bytes(16), bare=t & 1)
     # pick: the form of a response that a request's header lines ask for
     def pick(a, hdr, behind=b"\x17" + bytes(20), fake=None):
         at = r.data(rnd(8) + hdr + behind + rnd(8)) + 8

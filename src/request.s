@@ -61,13 +61,12 @@ record: stp x19, x30, [sp, #-48]!
         mov w12, #A_400
         b.ne 5f
         add x11, x1, #4                  // x11 = the path, up to a space, a question mark or the end
-        add x1, x1, #3                   // (a byte 23 at the latest),
-        li w5, 0x811c9dc5                // w5 = its hash (FNV-1a)
-        li w6, 0x01000193
-        b 2f
+        ldrb w8, [x1, #3]!               // (a byte 23 at the latest); w5 = its hash (FNV-1a), which
+        li w5, 0xb347da67                // the space before it starts: this, xor that space, times
+        li w6, 0x01000193                // the prime is 0x811c9dc5, the hash of nothing
 1:      eor w5, w5, w8
         mul w5, w5, w6
-2:      ldrb w8, [x1, #1]!
+        ldrb w8, [x1, #1]!
         subs w7, w8, #' ' + 1            // (above a space, and not "?": on)
         ccmp w7, #'?' - ' ' - 1, #4, hs
         b.ne 1b                          // x1 = behind the path
@@ -151,7 +150,7 @@ record: stp x19, x30, [sp, #-48]!
 // ETag, which that answer has at a known place. The request's header lines are at x1, up to
 // x2; x10 = SITE + 4. (Header names are looked for at the start of a line, their letters
 // small or capital; what a name's line holds is looked through as far as it goes.)
-// Keeps x1-x3, x10, x19 up; clobbers x0, x4-x9, x11, x13-x16 and the flags.
+// Keeps x1-x3, x10, x19 up; clobbers x0, x4-x9, x11, x13-x17, v0-v4 and the flags.
 pick:   mov x13, x30
         addc x14, x10, AT_OFF-4          // x14 = the response table
         add x15, x14, x12, lsl #4
@@ -200,23 +199,41 @@ pick_line:
 // among those from x5 up to x2, before a byte w4 (a line's end; 0: none). The bytes at x5
 // count with their bit 5 set, so that a letter is found small or capital (and a line end as
 // the "*" the header names begin with). If found: x5 = behind them. No byte from x2 on is
-// compared. Gives w9 = how many they are; clobbers x0 (`seek`), x6-x8, x16 and the flags,
-// and nothing else.
+// compared (up to 16 behind it are read). Gives w9 = how many they are; clobbers x0
+// (`seek`), x6-x8, x17, v0-v4 and the flags, and nothing else.
+// The places where their first byte is, or the line's end, are looked for 16 at a time.
 seek:   ldrb w9, [x0], #1
 seekn:  sub x6, x2, x9                   // (the last place where they could begin)
-1:      cmp x5, x6
-        b.hi 9f
+        ld1r {v1.16b}, [x0]              // their first byte,
+        dup v2.16b, w4                   // the line's end,
+        movi v3.16b, #0x20               // and bit 5, sixteen times
+1:      ldr q0, [x5]
+        orr v4.16b, v0.16b, v3.16b
+        cmeq v4.16b, v4.16b, v1.16b
+        cmeq v0.16b, v0.16b, v2.16b
+        orr v0.16b, v0.16b, v4.16b
+        shrn v0.8b, v0.8h, #4            // (four bits for each place)
+        fmov x7, d0
+        cbnz x7, 2f
+        add x5, x5, #16                  // none of the sixteen
+        cmp x5, x6
+        b.ls 1b
+2:      rbit x7, x7                      // (none at all: 16 on again, still behind the last)
+        clz x7, x7
+        add x5, x5, x7, lsr #2           // the first of them
+        cmp x5, x6
+        b.hi 9f                          // (ne)
         mov x7, x9
-2:      cbz x7, 3f
-        sub x7, x7, #1
+3:      cbz x7, 4f                       // All of them here? (the first, too: it may have been
+        sub x7, x7, #1                   // the line's end that stopped us)
         ldrb w8, [x5, x7]
-        ldrb w16, [x0, x7]
+        ldrb w17, [x0, x7]
         orr w8, w8, #0x20
-        cmp w8, w16
-        b.eq 2b
+        cmp w8, w17
+        b.eq 3b
         ldrb w8, [x5], #1                // Not here. On, unless this is the line's end
         eor w8, w8, w4
         cbnz w8, 1b
 9:      ret                              // (ne)
-3:      add x5, x5, x9                   // (eq)
+4:      add x5, x5, x9                   // (eq)
         ret

@@ -7,10 +7,13 @@
 // transcript's end so far; x21 = behind the ClientHello in the transcript: where our
 // ServerHello (or HelloRetryRequest, or the two bytes of an alert) is made.
 // Only `handshake` is called from other files (as in k15); `kx`, `kx1`, `hm32`, `shello`,
-// `thx`, `th1` are this file's own helpers.
+// `thx`, `thx0`, `th1` are this file's own helpers.
 .equ K, SLOTS + 128
 .if (F_HRR - 8) | (S_D - S_ES - 32) | (S_HS - S_D - 32) | (S_TS - S_HS - 32) | (S_TH - S_TS - 32) | (R_Y - R_X - 32)
   .error "tls.s counts on F_HRR being bit 3, and on which slots are neighbours (`handshake`, `kx`)"
+.endif
+.if (TR & 0xffff) | (CHMAX + EECERT_LEN + 0x200 > 0x10000)
+  .error "`thash` takes the transcript's length from the low 16 bits of where it ends"
 .endif
 
 // handshake: the ClientHello message at x1 (w2 bytes: what its record holds; up to 300 bytes
@@ -29,9 +32,9 @@ handshake:
         stp x21, x22, [sp, #16]
         mov x22, x1
         add x0, x28, #TR                 // The transcript. If this is the ClientHello we asked
-        ldrb w3, [x24, #C_FL2]           // for (below), it begins with what stands for the
-        tbz w3, #3, 1f                   // first one, its hash, and with our request, which is
-        mov x19, x2                      // made again from this one (the two have the same
+        ldrb w19, [x24, #C_FL2]          // for (below), it begins with what stands for the
+        tbz w19, #3, 1f                  // first one, its hash, and with our request, which is
+        orr x19, x19, x2, lsl #8         // made again from this one (the two have the same
         movz w4, #0x00fe                 // session id and suites)
         movk w4, #0x2000, lsl #16
         str w4, [x0], #4                 // (fe 00 00 20: a message that is a hash of 32 bytes)
@@ -39,12 +42,12 @@ handshake:
         mov x2, #32
         bl copy
         bl hrrmsg
-        mov x1, x22
-        mov x2, x19
+        mov x1, x22                      // (w19's low byte is C_FL2 until our ServerHello is
+        lsr x2, x19, #8                  // made; x2 is kept above it here)
 1:      mov x22, x0                      // the ClientHello, as the transcript has it
         ldr w8, [x1]                     // (w8 = its first four bytes, as they came: its type
-                                         // and length are judged below, whatever w2 is)
-        bl copy
+        sub w13, w2, #4                  // and length are judged below, whatever w2 is; w13 =
+        bl copy                          // the length it should say)
         mov x21, x0                      // behind it
         // What the client offers. Behind the session id, the cipher suites and the compression
         // methods come the extensions: type, length, data (two bytes each for the first two).
@@ -56,29 +59,27 @@ handshake:
         // bytes 00 1d 00 20: a client's other key shares are a kilobyte of random-looking
         // bytes, which can hold those four.)
         // w2 (0 now: `copy` left it so), bit 0: TLS 1.3 is offered, bit 8: x25519 is.
+        // (Up to the first extension, what lies behind the ClientHello may be read as if it
+        // were its own: that judges nothing, as an extension that begins behind its end ends
+        // behind it too. All of it is in reach: the transcript has room for a ClientHello of
+        // any size, and the buffer behind it for the 64 KiB more that its lengths can say.)
         mov x11, #0                      // where the x25519 share's key is (0: nowhere)
-        ldrb w7, [x22, #38]              // w7 = the session id's length (this and the next
-        add x12, x22, x7                 // length are within reach in any case: the transcript
-        ldrh w5, [x12, #39]!             // has room for a ClientHello of any size);
-        rev16 w5, w5                     // x12 = at the cipher suites' length
-        add x9, x12, x5
-        add x9, x9, #2                   // x9 = behind the suites: the compression methods
-        cmp x9, x21
-        b.hs .Lh_seen
-        ldrb w5, [x9]
-        add x0, x9, x5
-        add x0, x0, #3                   // behind them and the extensions' length
-.Lh_ext:
-        add x1, x0, #4
-        cmp x1, x21
-        b.hi .Lh_seen
-        ldr w5, [x0]
-        rev w5, w5                       // which it is, and its length
-        add x1, x1, w5, uxth             // where this extension ends
-        cmp x1, x21
+        ldrb w7, [x22, #38]              // w7 = the session id's length
+        add x12, x22, x7
+        ldrh w5, [x12, #39]!             // x12 = at the cipher suites' length
+        rev16 w5, w5
+        add x9, x12, x5                  // x9 + 2 = behind them: the compression methods
+        ldrb w5, [x9, #2]
+        add x1, x9, x5
+        add x1, x1, #5                   // behind them and the extensions' length
+.Lh_nxt:
+        ldr w5, [x1], #4                 // which it is, and its length
+        rev w5, w5
+        add x0, x1, #2                   // (behind a length of two bytes)
+        add x1, x1, w5, uxth
+        cmp x1, x21                      // x1 = where this extension ends
         b.hi .Lh_seen
         lsr w5, w5, #16
-        add x0, x0, #6                   // (behind a length of two bytes)
         cmp w5, #51
         b.eq .Lh_ks
         mov w4, #0x1d00                  // The groups: is x25519 among them?
@@ -89,16 +90,13 @@ handshake:
         sub x0, x0, #1                   // The versions (after a length of one byte): is TLS
         mov w4, #0x0403                  // 1.3 among them?
 .Lh_list:
-        add x5, x0, #2                   // (is the word w4 among the words up to the extension's end?)
-        cmp x5, x1
+        ldrh w3, [x0], #2                // (is the word w4 among the words up to the extension's end?)
+        cmp x0, x1
         b.hi .Lh_nxt
-        ldrh w3, [x0], #2
         cmp w3, w4
         b.ne .Lh_list
         orr w2, w2, w4                   // (03 04 has bit 0 and not bit 8, 00 1d bit 8 and not bit 0)
-.Lh_nxt:
-        mov x0, x1
-        b .Lh_ext
+        b .Lh_nxt
 .Lh_ks: add x5, x0, #36                  // The key shares: group, length, key
         cmp x5, x1
         b.hi .Lh_nxt
@@ -124,31 +122,29 @@ handshake:
         mov w3, #0x4602                  // (70)
         tbz w2, #0, .Lh_no
         mov w3, #0x3202                  // (50, "decode error": a session id is 32 bytes at
-        sub x4, x21, x22                 // most, RFC 8446, 4.1.2: our ServerHello has the
-        sub w4, w4, #4                   // client's, and with a longer one its lengths would
-        cmp w7, #32                      // not fit their one byte; and the message is as long
-        ccmp w5, w4, #0, ls              // as it says, which is what the record holds: 01, and
-        b.ne .Lh_no                      // in three bytes its length without these four)
+        cmp w7, #32                      // most, RFC 8446, 4.1.2: our ServerHello has the
+        ccmp w5, w13, #0, ls             // client's, and with a longer one its lengths would
+        b.ne .Lh_no                      // not fit their one byte; and the message is as long
+                                         // as it says, which is what the record holds: 01, and
+                                         // in three bytes its length without these four)
         mov w3, #0x2f02                  // (47, "illegal parameter": of compression methods
-        ldrh w6, [x9]                    // there is one, none: 01 00, RFC 8446, 4.1.2. TLS 1.3
+        ldrh w6, [x9, #2]                // there is one, none: 01 00, RFC 8446, 4.1.2. TLS 1.3
         cmp w6, #1                       // is among the client's versions, so it has
-        b.ne .Lh_no                      // extensions, and x9 is where these are)
+        b.ne .Lh_no                      // extensions, and x9 + 2 is where these are)
         mov w3, #0x2802                  // (40)
-1:      add x6, x12, #4                  // Ours, 13 01 (AES-128-GCM), among the client's cipher
-        cmp x6, x9                       // suites (two bytes each, from behind their length up
-        b.hi .Lh_no                      // to x9: they lie inside the ClientHello, or TLS 1.3
-        ldrh w6, [x12, #2]!              // would not have been found behind them)
-        cmp w6, #0x113
+1:      ldrh w6, [x12, #2]!              // Ours, 13 01 (AES-128-GCM), among the client's cipher
+        cmp x12, x9                      // suites (two bytes each, from behind their length up
+        b.hi .Lh_no                      // to x9 + 2: they lie inside the ClientHello, or TLS 1.3
+        cmp w6, #0x113                   // would not have been found behind them)
         b.ne 1b
         cbnz x11, .Lh_has
-        ldrb w6, [x24, #C_FL2]
-        tbnz w6, #3, .Lh_no              // (asked once already)
+        tbnz w19, #3, .Lh_no             // (asked once already)
         tbz w2, #8, .Lh_no
         // No share for x25519, but the client has it: it is asked for a ClientHello with
         // one (a HelloRetryRequest, which is all of our flight this time). The connection
         // goes on waiting for a ClientHello, and keeps, where its keys will be, the hash of
         // this one: the transcript has that in its place.
-        orr w6, w6, #F_HRR
+        orr w6, w19, #F_HRR
         strb w6, [x24, #C_FL2]
         add x0, x24, #C_KIV
         mov x1, x22
@@ -171,12 +167,14 @@ handshake:
         add x0, x21, #6                  // ServerHello (RFC 8446, 4.1.3): a random of our own
         mov x2, #4                       // behind where its type, length and version go,
         bl rand
-        mov w6, #86                      // these, the client's session id, our suite, the
+        mov w6, #86 << 24                // these, the client's session id, our suite, the
         bl shello                        // extensions, the key share's header ...
         mov x1, x11
         bl xdh                           // ... + our key share; R_X = the shared secret
         mov w3, #0x2f02                  // (47)
         b.eq .Lh_no
+        and w4, w19, #0xf0               // Nothing that comes now fails: C_FL2's low four bits
+        strb w4, [x24, #C_FL2]           // go (the window's shift stays)
         mov x4, x0                       // the ServerHello's end (`copy` keeps x4). Behind it:
         add x1, x27, #EECERT - robase    // EncryptedExtensions + Certificate
         mov x2, #EECERT_LEN
@@ -238,8 +236,7 @@ handshake:
         lsl w2, w2, #8                   // 30 n: 0x30 + ((n + 10) << 8) - (10 << 8)
         sub w2, w2, #0x9d0
         strh w2, [x22, #8]
-        mov x22, x0
-        bl thx                           // TH = the hash as far as CertificateVerify
+        bl thx0                          // TH = the hash as far as CertificateVerify
         movz w4, #0x0014                 // Finished: 14 00 00 20, and the HMAC of that hash
         movk w4, #0x2000, lsl #16        // under the finished key
         str w4, [x22], #4
@@ -247,27 +244,22 @@ handshake:
         add x19, x28, #K + S_D
         add x1, x28, #K + S_TH
         bl hm32
-        mov x22, x0                      // the transcript's end
-        bl thx                           // TH = the hash of all of it
+        bl thx0                          // TH = the hash of all of it
         add x0, x28, #K + S_D
         add x1, x27, #L_CATS - robase
         bl kx                            // D = the client application traffic secret (of ES)
-        add x0, x0, #32
         add x1, x27, #L_SATS - robase
-        bl kx1                           // TS = the server application traffic secret (of ES)
+        bl kx1                           // HS = the server application traffic secret (of ES)
         sub x19, x0, #32
-        add x0, x28, #KA
-        bl keys                          // our key and iv,
-        sub x19, x19, #S_TS - S_D
-        sub x0, x0, #20
-        bl keys                          // and behind them the client's
-        add x0, x24, #C_KIV              // (`keys` writes 20 bytes too many: not into the
-        add x1, x28, #KA                 // connection)
-        mov x2, #88
+        add x0, x24, #C_KIV
+        bl keys                          // our key and iv, where the connection keeps them
+        sub x19, x19, #S_HS - S_D        // (`keys` writes 20 bytes too many: where the
+        add x0, x28, #KA                 // client's go), and the client's, which go behind
+        bl keys                          // them: made aside, as behind ours those 20 bytes
+        add x0, x24, #C_KIV + 44         // would not be the connection's
+        add x1, x28, #KA
+        mov x2, #44
         bl copy
-        ldrb w4, [x24, #C_FL2]
-        and w4, w4, #0xf0                // (the window's shift stays)
-        strb w4, [x24, #C_FL2]
         mov w4, #1                       // (C_ST was 0: its handshake is done)
         str w4, [x24, #C_ST]
         // The flight: the message at x21 (a ServerHello or a HelloRetryRequest: its fourth
@@ -320,32 +312,30 @@ hrrmsg: mov x29, x30
         add x1, x27, #L_HRR - robase
         mov x2, #17
         bl sha256
-        mov w6, #52
+        mov w6, #52 << 24
         bl shello
+        sturb w3, [x0, #-5]              // two bytes of key share (w3: `shello`),
         mov w3, #12
-        sturb w3, [x0, #-15]             // twelve bytes of extensions,
-        mov w3, #2
-        sturb w3, [x0, #-5]              // two of key share,
+        sturb w3, [x0, #-15]             // twelve of extensions,
         sub x0, x0, #2                   // and no key's length behind the group
         ret x29
 
 // shello: a ServerHello but for its random and its key: x0 = behind the random (38 bytes
 // into the message), x22 = the ClientHello, w6 = the message's length without its first
-// four bytes and without the session id (86; 52 for a HelloRetryRequest). Writes the first
-// six bytes (type 2, the length in one byte, the version 03 03: ours, not the client's)
-// before the random, and behind it the client's session id with its length, our cipher
-// suite, the extensions' length, the version and the key share's header (SHTAIL). Of the
-// client's bytes only the session id is taken. Returns x0 = behind that: where the key
-// goes. Clobbers x1-x3, x16, x17.
+// four bytes and without the session id, shifted left 24 (86; 52 for a HelloRetryRequest).
+// Writes the first six bytes (type 2, the length in one byte, the version 03 03: ours, not
+// the client's) before the random, and behind it the client's session id with its length,
+// our cipher suite, the extensions' length, the version and the key share's header
+// (SHTAIL). Of the client's bytes only the session id is taken. Returns x0 = behind that:
+// where the key goes, and w3 = 2 in its low byte. Clobbers x1-x3, x16, x17.
 shello: mov x17, x30
-        add x1, x22, #38
-        ldrb w2, [x1]
-        add w3, w2, w6
-        lsl w3, w3, #24
-        orr w3, w3, #2
-        stur w3, [x0, #-38]              // 02 00 00 and the length
         mov w3, #0x0303
         sturh w3, [x0, #-34]
+        add x1, x22, #38
+        ldrb w2, [x1]
+        add w3, w6, w2, lsl #24
+        orr w3, w3, #2
+        stur w3, [x0, #-38]              // 02 00 00 and the length
         add x2, x2, #1
         bl copy                          // the session id behind its length
         add x1, x27, #SHTAIL - robase
@@ -373,7 +363,9 @@ derint: mov w2, #32
         b.pl 3b
         ret
 
-// thx: `thash` for the transcript's end in x22 (`handshake` has it there).
+// thx: `thash` for the transcript's end in x22 (`handshake` has it there); thx0: for its
+// end in x0, which x22 then says too.
+thx0:   mov x22, x0
 thx:    mov x4, x22
 // thash: S_TH = SHA-256 of the transcript, which lies from TR up to x4. The transcript is
 // hashed as it grows: TSH is its state after the whole blocks before TPOS, and each call
@@ -384,9 +376,8 @@ thash:  ldr x1, [x28, #TPOS]
         ldp q0, q1, [x28, #TSH]
 th1:    mov x29, x30
         stp q0, q1, [x28, #SH]           // (`shablk` works on the state at SH)
-        add x3, x28, #TR
-        sub x3, x4, x3                   // the transcript's length
-        sub x2, x4, x1
+        and x3, x4, #0xffff              // the transcript's length (TR is a multiple of 64 KiB,
+        sub x2, x4, x1                   // as x28 is of 2 MiB, and the transcript is shorter)
         lsr x2, x2, #6
         bl shablk
         str x1, [x28, #TPOS]
