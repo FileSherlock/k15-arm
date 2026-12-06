@@ -6,8 +6,7 @@
 // The 2 MiB block boot gives us (not cached: the card reads and writes it behind our back):
 // 256 receive buffers of 2 KiB, then 256 transmit buffers of 2 KiB. Descriptor i of a ring
 // is buffer i for good. What says how far we are is the card's own registers: no state
-// here but where the transmit buffers are (NICB).
-.equ NICB,              NST + 16        // qword: the transmit buffers
+// here (the block is x28 + 2 MiB, as start.s lays memory out: `txbuf` finds it from x28).
 
 .equ GENET_HI,          GENET >> 16     // (GENET = 0xfd580000)
 .equ SYS_PORT_CTRL,     0x0004          // PORT_MODE_EXT_GPHY = 3
@@ -43,21 +42,21 @@
 .equ DMA_SCB_BURST_SIZE, RING16 + 0x4c
 .equ MBOX_HI,           MBOX >> 16      // (MBOX = 0xfe00b880: read 0x00, status 0x18, write 0x20)
 
-// nicinit: the card made ready, x0 = the block (zeroed). Our address goes to MAC. Waits for
-// the cable: a server without one has nothing to do. Clobbers x0-x15, the flags.
+// nicinit: the card made ready, x19 = the block (x28 + 2 MiB, zeroed). Our address goes
+// to MAC. Waits for the cable: a server without one has nothing to do. Clobbers x0-x15,
+// x19 (512 KiB on, then), the flags.
 nicinit:
         mov x15, x30
-        mov w1, #32                      // Our address is the firmware's to say: a message
-        str w1, [x0]                     // of 32 bytes on its property channel (8): tag
-        movz w1, #0x0001, lsl #16        // 0x00010003, "get board MAC address", with room
-        movk w1, #0x0003                 // for 8 bytes of answer (the rest is zeros)
-        mov w2, #8
-        stp w1, w2, [x0, #8]
+        movz x1, #0x0003                 // Our address is the firmware's to say: a message
+        movk x1, #0x0001, lsl #16        // of 32 bytes on its property channel (8): tag
+        movk x1, #8, lsl #32             // 0x00010003, "get board MAC address", with room
+        mov w2, #32                      // for 8 bytes of answer (the rest is zeros)
+        stp x2, x1, [x19]
         movz x8, #MBOX_HI, lsl #16
         movk x8, #MBOX & 0xffff
 1:      ldr w1, [x8, #0x18]
         tbnz w1, #31, 1b                 // (the mailbox is full)
-        orr w1, w0, #0xc0000000          // where the firmware sees that memory,
+        orr w1, w19, #0xc0000000         // where the firmware sees that memory,
         orr w1, w1, #8                   // and the channel
         str w1, [x8, #0x20]
 2:      ldr w2, [x8, #0x18]
@@ -65,7 +64,7 @@ nicinit:
         ldr w2, [x8]
         cmp w2, w1
         b.ne 2b                          // (not the answer to this)
-        ldur x10, [x0, #20]
+        ldur x10, [x19, #20]
         str x10, [x28, #MAC]             // (six bytes, and two that nobody reads)
 
         movz x8, #GENET_HI, lsl #16
@@ -84,16 +83,14 @@ nicinit:
         str w1, [x8, #UMAC_MAC1]
         mov w1, #0x8000                  // every descriptor gets its buffer; a receive one
         movk w1, #0x0800, lsl #16        // says: the card's (DMA_OWN), 2048 bytes of room
-        add x3, x0, #0x80, lsl #12       // (the transmit buffers: 512 KiB on)
-        str x3, [x28, #NICB]
-        mov x6, x3
-3:      stp w1, w0, [x4], #8
+        add x3, x19, #0x80, lsl #12      // (the transmit buffers: 512 KiB on)
+3:      stp w1, w19, [x4], #8
         str wzr, [x4], #4
         stp wzr, w3, [x5], #8
         str wzr, [x5], #4
         add x3, x3, #2048
-        add x0, x0, #2048
-        cmp x0, x6
+        add x19, x19, #2048
+        tst x19, #0x7ffff                // (until x19 is where x3 began)
         b.ne 3b
         bl gtab                          // both rings go
 
@@ -102,25 +99,25 @@ nicinit:
         // SKEW_EN = bit 8, written with WREN = bit 15), and not the transmit clock (shadow 3
         // of register 0x1c, GTXCLK_EN = bit 9: written with bit 15), which the MAC delays.
         // It is not reset: what it has from power-on (negotiate, every speed) is what we want.
-        movz w1, #0x0418, lsl #16
+        movz w1, #0x0438, lsl #16
         movk w1, #0x7007
         bl mdio
-        movz w1, #0x0818, lsl #16
+        movz w1, #0x0838, lsl #16
         bl mdio
         mov w1, #0x8107
         orr w1, w1, w0
-        movk w1, #0x0418, lsl #16
+        movk w1, #0x0438, lsl #16
         bl mdio
-        movz w1, #0x041c, lsl #16
+        movz w1, #0x043c, lsl #16
         movk w1, #0x0c00
         bl mdio
-        movz w1, #0x081c, lsl #16
+        movz w1, #0x083c, lsl #16
         bl mdio
-        movz w1, #0x041c, lsl #16
+        movz w1, #0x043c, lsl #16
         movk w1, #0x8c00
         bfxil w1, w0, #0, #9
         bl mdio
-5:      movz w1, #0x0801, lsl #16        // BMSR: until the link is up and negotiated
+5:      movz w1, #0x0821, lsl #16        // BMSR: until the link is up and negotiated
         bl mdio
         mov w1, #0x24
         bics w1, w1, w0
@@ -130,13 +127,11 @@ nicinit:
         eor w1, w1, #0x20                // no word of it in the frames (OOB_DISABLE off),
         and w1, w1, #~(1 << 16)          // the transmit clock delayed (ID_MODE_DIS off)
         str w1, [x8, #EXT_RGMII_OOB_CTRL]
-        movz w1, #0x0819, lsl #16        // Auxiliary status: what was agreed, bits 8-10:
+        movz w1, #0x0839, lsl #16        // Auxiliary status: what was agreed, bits 8-10:
         bl mdio                          // 6, 7: 1000; 3, 5: 100; 1, 2: 10 Mbit/s (full
-        ubfx w0, w0, #8, #3              // duplex is taken for granted: a switch's)
-        cmp w0, #3
-        cset w1, hs
-        cmp w0, #6
-        cinc w1, w1, hs
+        ubfx w0, w0, #8, #3              // duplex is taken for granted: a switch's): the
+        mov w1, #3                       // speed is that / 3
+        udiv w1, w0, w1
         lsl w1, w1, #2
         orr w1, w1, #0x10                // (CMD_PROMISC: every frame comes up, and `tcp` looks
         str w1, [x8, #UMAC_CMD]          // at whom it is for. Every other driver either sets
@@ -144,10 +139,9 @@ nicinit:
         str w1, [x8, #UMAC_CMD]          // that it hears broadcasts, ARP's, without.) The MAC
         ret x15                          // at that speed, and on: TX_EN | RX_EN
 
-// mdio: the PHY's register as w1 says (2 << 26 to read or 1 << 26 to write, register << 16,
-// data); w0 = what was read. x8 = GENET. Clobbers w1.
-mdio:   orr w1, w1, #1 << 21             // PHY 1
-        str w1, [x8, #MDIO_CMD]
+// mdio: the PHY's register as w1 says (2 << 26 to read or 1 << 26 to write, PHY 1 << 21,
+// register << 16, data); w0 = what was read. x8 = GENET. Clobbers w1.
+mdio:   str w1, [x8, #MDIO_CMD]
         orr w1, w1, #1 << 29
         str w1, [x8, #MDIO_CMD]          // START_BUSY
 1:      ldr w0, [x8, #MDIO_CMD]
@@ -156,15 +150,18 @@ mdio:   orr w1, w1, #1 << 21             // PHY 1
         ret
 
 // gtab: the registers the table at x9 names get its values, each with some time behind it
-// (U-Boot waits 10 us after some): pairs of offset (a halfword; 0 ends) and value (a
-// dword). x8 = GENET; x9 moves on past the end. Clobbers w1-w3.
+// (U-Boot waits 10 us after some): an offset (a halfword; 0 ends), + 1 if a value (a dword)
+// follows; else the value is 0, which is what the time behind the one before leaves in w3.
+// x8 = GENET; x9 moves on past the end. Clobbers w1, w3.
 gtab:   ldrh w1, [x9], #2
         cbz w1, 2f
-        ldr w2, [x9], #4
-        str w2, [x8, x1]
+        tbz w1, #0, 1f
+        ldr w3, [x9], #4
+        sub w1, w1, #1
+1:      str w3, [x8, x1]
         mov w3, #0x8000
-1:      subs w3, w3, #1
-        b.ne 1b
+3:      subs w3, w3, #1
+        b.ne 3b
         b gtab
 2:      ret
 
@@ -215,8 +212,8 @@ txbuf:  movz x16, #GENET_HI, lsl #16
         tst w17, #0xff00
         b.ne 1b
         and x19, x19, #0xff
-        ldr x17, [x28, #NICB]
-        add x19, x17, x19, lsl #11
+        add x19, x28, x19, lsl #11
+        add x19, x19, #0x280, lsl #12    // (the transmit buffers: the block's second 512 KiB)
         ret
 
 // txgo: the frame of x2 bytes at x19 (where `txbuf` said) goes out: its descriptor says so

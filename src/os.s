@@ -331,10 +331,15 @@ SHTAIL: .byte 0x13, 0x01, 0x00, 0x00, 0x2e, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04
         .byte 0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20
 
 .if VIRT == 0
-// What `nicinit` (genet.s) writes to the card's registers, in U-Boot's order: offset, value.
+// What `nicinit` (genet.s) writes to the card's registers, in U-Boot's order: offset, value
+// (a halfword; + 1 if a dword with the value follows, which a table's first has: else 0).
 .macro gw off, val
-        .hword \off
+  .if \val
+        .hword \off + 1
         .long \val
+  .else
+        .hword \off
+  .endif
 .endm
 GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
         gw 0x0008, 2                    // SYS_RBUF_FLUSH_CTRL: flush,

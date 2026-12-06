@@ -18,18 +18,15 @@
 .endif
 
 // nicinit: finds the card among the 32 virtio-mmio devices, resets it and starts it: MAC =
-// its address, both queues' rings and buffers in the 2 MiB at x0 (zeroed, 16-aligned,
-// identity-mapped), N = 256 buffers each or as many as the device allows, all of queue 0's
+// its address, both queues' rings and buffers in the 2 MiB at x19 (zeroed, 2 MiB-aligned:
+// `txgo` finds a queue's megabyte from a frame's address; identity-mapped), N = 256 buffers each or as many as the device allows, all of queue 0's
 // handed to it. No card (of version 2): `reset`.
 // Clobbers x1-x6, x8-x15. (nicin1: the same with at most w1 buffers a queue, a power of
 // two up to 256: for tests.)
 nicinit: mov w1, #256
 nicin1: li x2, VIRTIO
-        movz x3, #0x6976
-        movk x3, #0x7472, lsl #16
-        movk x3, #2, lsl #32             // "virt", version 2
-1:      ldp x4, x5, [x2]                 // MagicValue | Version, DeviceID | VendorID
-        cmp x4, x3
+1:      ldp w4, w5, [x2, #4]             // Version, DeviceID (the slots are virt's: its
+        cmp w4, #2                       // magic is in each)
         ccmp w5, #1, #0, eq              // a network card?
         b.eq 2f
         add x2, x2, #0x200
@@ -58,7 +55,7 @@ nicin1: li x2, VIRTIO
         str w11, [x2, #0x38]             // QueueNum: N
         sub w12, w11, #1
         neg w10, w11
-        add x3, x0, x4, lsl #20          // the queue's megabyte
+        add x3, x19, x4, lsl #20         // the queue's megabyte
         add x5, x3, #Q_BUF
         stp x3, x10, [x9, #-32]!         // VTX, VTXK; then VRX, VRXK
         str x5, [x9, #16]                // VTXB
@@ -85,10 +82,10 @@ nicin1: li x2, VIRTIO
         str wzr, [x2, #0x50]             // QueueNotify 0: there are buffers
         ret
 
-// nicrx: the next frame the device has for us, if there is one: to FR (x25; copied in 16s,
-// so up to 16 bytes more), its length to RXLEN, its buffer back to the device, and ne.
+// nicrx: the next frame the device has for us, if there is one: to FR (x25; copied in 32s,
+// so up to 32 bytes more), its length to RXLEN, its buffer back to the device, and ne.
 // None: eq. A frame of more than 1514 bytes (or with less than the device's header) is
-// dropped: eq as well. Clobbers x0-x8, x10, x11, x16, x17.
+// dropped: eq as well. Clobbers x0-x8, x16, x17, v0, v1.
 nicrx:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring first
         ldrh w3, [x16, #Q_AVAIL + 2]     // buffers given to the device: N, and each that came back
         ldrh w6, [x16, #Q_USED + 2]      // buffers it has used (16 bits of each count)
@@ -109,9 +106,9 @@ nicrx:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring
         b.eq 2f
         str w2, [x28, #RXLEN]
         mov x0, x25
-1:      ldp x10, x11, [x1], #16
-        stp x10, x11, [x0], #16
-        subs w2, w2, #16
+1:      ldp q0, q1, [x1], #32
+        stp q0, q1, [x0], #32
+        subs w2, w2, #32
         b.pl 1b                          // (ends below zero: ne, and nothing changes that)
 2:      add x5, x16, x4, lsl #1          // The buffer goes back: the avail ring's next place
         strh w8, [x5, #Q_AVAIL + 4]      // has the same number (the counts are N apart).
@@ -152,12 +149,11 @@ vtxgo:
 .else
 txgo:
 .endif
-        ldr x16, [x28, #VTX]
-        sub x17, x19, x16                // Q_BUF + 2048 i
-        add x17, x16, x17, lsr #7        // Q_DESC + 16 i: its descriptor
-        add x2, x2, #Q_HDR
-        str x2, [x17, #8]                // length with the header; flags 0: for the device to read
-        sub x2, x2, #Q_HDR
+        and x16, x19, #-0x100000         // the queue's megabyte (VTX), and in it
+        bfxil x16, x19, #7, #13          // Q_DESC + 16 i, from Q_BUF + 2048 i: its descriptor
+        add x17, x2, #Q_HDR
+        str x17, [x16, #8]               // length with the header; flags 0: for the device to read
+        and x16, x16, #-0x100000
         ldrh w17, [x16, #Q_AVAIL + 2]    // (the ring has had the place's number since `nicinit`)
         add w17, w17, #1
         dmb ishst

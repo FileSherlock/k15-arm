@@ -50,6 +50,24 @@ for _ in range(3):
     counted("open 32", "open", big, r.data(os.urandom(48)), 32, 1, s={19: kiv})
 # -- net: (more of net's entries here)
 # -- boot: (more of boot's entries here)
+# virtio.s's nicrx (frames of 60 and 1514 bytes), txbuf, txgo, txkick, on queues that are only
+# memory (their used rings say NO_NOTIFY: the device is never told; N = 256).
+import struct
+rq, tq = 0x44000000, 0x44100000
+def vq(at, used, avail, ring=b""):          # flags, idx (and entries) of a used ring; the avail idx
+    r.call("copy", at, r.data(struct.pack("<HH", 1, used) + ring), 4 + len(ring))
+    r.call("copy", at + 0xc02, r.data(struct.pack("<H", avail)), 2)
+r.call("copy", U.bss("VRX"), r.data(struct.pack("<QI", rq, 2**32 - 256)), 12)
+r.call("copy", U.bss("VTX"), r.data(struct.pack("<QIIQ", tq, 2**32 - 256, 0, tq + 0x80000)), 24)
+for n in (60, 1514):
+    for _ in range(4):
+        vq(rq, 1, 256, struct.pack("<II", 5, n + 12))
+        counted("nicrx %d" % n, "nicrx")
+for _ in range(4):
+    vq(tq, 0, 0)
+    counted("txbuf", "txbuf")
+    counted("txgo", "txgo", 0, 0, 60, s={19: tq + 0x80000})
+    counted("txkick", "txkick")
 cl = U.tls_client(curve="X25519")
 (t, rec), = U.records(U.tls_step(cl)[0])
 ch = rec[5:]

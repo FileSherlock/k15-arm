@@ -1,4 +1,4 @@
-// setup.s: `setup`, `tables`, `secrets`, `shaconst` — what is left to do between the boot
+// setup.s: `shaconst`, `setup`, `tables`, `secrets` — what is left to do between the boot
 // code and the first frame: the constants of SHA-256, AES and the curves, the table space
 // divided, the clock's divisor, the card, what every key schedule starts with, the key of
 // `prf` (port of ../k15/src/setup.asm, of start.asm's division of the table space and of
@@ -9,12 +9,50 @@
   .error "setup.s takes S_EH | S_ES, OOBASE | TMF, TMT | HSP, TQB | CNTDIV for neighbours, a TLS bucket for 2 KiB"
 .endif
 
-// setup: entered by a jump from the boot code (start.s): the MMU is on, x25-x28 and sp are
-// set, the BSS at x28 is zero. x19 = a block of 2 MiB for the card's buffers; x20, x21 =
-// the table space's start and end (see `tables`). It never returns: it ends in `poll`.
-// (In a test build its parts return, to x23: test/drv.s's `tpart`.)
-setup:  bl shaconst                      // SHA-256's constants (KT, HT),
-        bl sboxinit                      // AES's S-box (v16-v31),
+// shaconst: the SHA-256 constants from their definition: KT[i] = frac(cbrt(prime i)) * 2^32
+// for the first 64 primes (in doubles, y = sqrt(p / y) until y^3 = p), HT[i] =
+// frac(sqrt(prime i)) * 2^32 for the first 8. The primes come from the 64th down, so the eight
+// that count for HT are the last to be written there. Clobbers x9-x13, d0-d2. At boot it is
+// not called: `_start` falls through to it, and it to `setup` (a test build's returns:
+// test/drv.s calls it).
+shaconst:
+        add x12, x28, #KT + 256
+        add x13, x28, #HT
+        mov w9, #312
+1:      sub w9, w9, #1                   // the next candidate down
+        mov w10, w9
+2:      sub w10, w10, #1                 // its largest divisor below itself:
+        udiv w11, w9, w10
+        msub w11, w11, w10, w9
+        cbnz w11, 2b
+        cmp w10, #1                      // 1, if it is a prime
+        b.ne 1b
+        ucvtf d0, w9                     // p
+        fmov d1, d0                      // y
+3:      fdiv d2, d0, d1                  // y = sqrt(p / y), 64 times (w11 counts from the 0
+        fsqrt d1, d2                     // the division left): each step halves y's distance
+        add w11, w11, #1                 // to the root (in logarithms), and from the 42nd on
+        tbz w11, #6, 3b                  // its 32 bits of fraction are right for all 64 primes
+        fcvtzu x10, d1, #32
+        str w10, [x12, #-4]!             // (the low 32 bits: the fraction)
+        fsqrt d1, d0
+        fcvtzu x10, d1, #32
+        and x11, x12, #0x1c
+        eor x11, x11, #4                 // (the state's words lie in swapped pairs: `shablk`)
+        str w10, [x13, x11]
+        tst x12, #0xff
+        b.ne 1b
+.if TEST
+        ret
+.endif
+        // falls through
+
+// setup: reached from the boot code (start.s) by way of `shaconst` (SHA-256's constants,
+// KT and HT): the MMU is on, x25-x28 and sp are set, the BSS at x28 is zero. x19 = a block
+// of 2 MiB for the card's buffers; x20, x21 = the table space's start and end (see
+// `tables`). It never returns: it ends in `poll`. (In a test build its parts return, to
+// x23: test/drv.s's `tpart`.)
+setup:  bl sboxinit                      // AES's S-box (v16-v31),
         bl ecinit                        // what the curves need (fields, constants, tables)
         // falls through
 
@@ -84,8 +122,9 @@ tables: mov w2, #1 << 18                 // w2 = 4 n: halved until n x 2^17 byte
         ldr w0, [x28, #TNOW]
         str w0, [x28, #BORN]
 .endif
-        mov x0, x19                      // The card, with its block (now: x19 is where sha.s
-        bl nicinit                       // has the secret; a frame that comes meanwhile waits)
+        bl nicinit                       // The card, with its block, x19 (now: x19 is where
+                                         // sha.s has the secret; a frame that comes meanwhile
+                                         // waits)
         // falls through
 
 // secrets: what every key schedule starts with, in SLOTS (where S_Z is zeros, as all of the
@@ -111,41 +150,3 @@ secrets:
         ret x23
 .endif
         b poll
-
-// shaconst: the SHA-256 constants from their definition: KT[i] = frac(cbrt(prime i)) * 2^32
-// for the first 64 primes (Newton's method in doubles), HT[i] = frac(sqrt(prime i)) * 2^32
-// for the first 8. The primes come from the 64th down, so the eight that count for HT are
-// the last to be written there. Clobbers x9-x13, d0-d3.
-shaconst:
-        add x12, x28, #KT + 256
-        add x13, x28, #HT
-        mov w9, #312
-1:      sub w9, w9, #1                   // the next candidate down
-        mov w10, w9
-2:      sub w10, w10, #1                 // its largest divisor below itself:
-        udiv w11, w9, w10
-        msub w11, w11, w10, w9
-        cbnz w11, 2b
-        cmp w10, #1                      // 1, if it is a prime
-        b.ne 1b
-        ucvtf d0, w9                     // p
-        fmov d1, d0                      // y
-        fmov d3, #3.0
-        mov w10, #40
-3:      fmul d2, d1, d1
-        fdiv d2, d0, d2
-        fadd d2, d2, d1
-        fadd d2, d2, d1
-        fdiv d1, d2, d3                  // y = (2 y + p / y^2) / 3
-        subs w10, w10, #1
-        b.ne 3b
-        fcvtzu x10, d1, #32
-        str w10, [x12, #-4]!             // (the low 32 bits: the fraction)
-        fsqrt d1, d0
-        fcvtzu x10, d1, #32
-        and x11, x12, #0x1c
-        eor x11, x11, #4                 // (the state's words lie in swapped pairs: `shablk`)
-        str w10, [x13, x11]
-        tst x12, #0xff
-        b.ne 1b
-        ret

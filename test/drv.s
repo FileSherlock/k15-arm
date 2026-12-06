@@ -171,6 +171,7 @@ tcnt:   mrs x0, cntvct_el0
 // them all: x0 = how often `txbuf`, `txgo`, `txkick` did not keep a register (of x0-x15,
 // x18, x19, x29) or the flags.
 tnic:   stp x29, x30, [sp, #-16]!
+        mov x19, x0
         mov x20, x2
         mov x21, x3
         mov x22, x4
@@ -596,6 +597,7 @@ tcpl:   mov x17, x30
 tnet:   stp x29, x30, [sp, #-16]!
         mrs x20, cntfrq_el0
         mul x20, x20, x2
+        mov x19, x0
         bl nicinit
         bl txbuf
         mov x0, x19

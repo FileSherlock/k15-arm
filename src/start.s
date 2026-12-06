@@ -1,7 +1,8 @@
-// start.s: `_start`, `reset` — where the image is entered, up to memory that is ours and the
-// MMU: the other cores parked, the read-only data moved out of the code's block, what a
-// loader left zeroed, page tables that say who may do what, then `setup` (port of
+// start.s: `_start` — where the image is entered, up to memory that is ours and the MMU:
+// the other cores parked, the read-only data moved out of the code's block, what a loader
+// left zeroed, page tables that say who may do what, then `setup` (port of
 // ../k15/src/start.asm). The first version: one processor, EL2 throughout, no interrupts.
+// (`reset` and `park` are in poll.s: _start falls through to setup.s.)
 //
 // Memory, in blocks of 2 MiB from BASE, the 2 MiB boundary below the image (0 on a Pi,
 // 0x40000000 on virt: a gigabyte's start, and the image is 0x80000 above it):
@@ -24,10 +25,11 @@
 // before it is on would start us anew: nothing can fault there).
 // Takes nothing (what the firmware has in the registers is not used). Until the MMU is
 // on, memory is read and written in aligned qwords only.
-// Gives `setup` (by a jump): x25-x28 and sp as os.s says, x19 = the card's block (2 MiB,
-// zeroed, not cached), x20 = the table space, x21 = its end (2 MiB aligned; NOT zeroed:
-// it is as the loader left it, and whoever uses a part zeroes it). Level 2 of the page
-// tables is at x20 - 0x2000, level 1 at x20 - 0x1000. x0-x10 are scratch.
+// Gives `setup` (falling through to it by way of `shaconst`): x25-x28 and sp as os.s says,
+// x19 = the card's block (2 MiB, zeroed, not cached), x20 = the table space, x21 = its end
+// (2 MiB aligned; NOT zeroed: it is as the loader left it, and whoever uses a part zeroes
+// it). Level 2 of the page tables is at x20 - 0x2000, level 1 at x20 - 0x1000. x0-x10 are
+// scratch.
 .globl _start
 _start:
 .if TEST
@@ -113,16 +115,15 @@ _start:
         tst x9, #0x3fffffff              // is not ours, mapped like the gigabytes below)
         b.ne 1b
         msr ttbr0_el2, x1                // level 1 (level 2 is 0x1000 below: | 3 = a table)
+        // (x4 is what the loop made last: x3 | the gigabyte behind ours, memory)
 .if VIRT
-        orr x4, x3, #8                   // 0: the devices (UART, virtio)
-        sub x5, x1, #0xffd               // 1 GiB: ours
-        stp x4, x5, [x1]
-        orr x4, x3, #0x80000000          // 2 and 3 GiB: memory, where there is any
-        orr x5, x3, #0xc0000000
+        orr x5, x3, #8                   // 0: the devices (UART, virtio)
+        sub x6, x1, #0xffd               // 1 GiB: ours
+        stp x5, x6, [x1]
+        orr x5, x4, #0x40000000          // 2 (x4) and 3 GiB: memory, where there is any
 .else
-        sub x4, x1, #0xffd               // 0: ours
-        orr x5, x3, #0x40000000          // 1 and 2 GiB: memory, where there is any
-        stp x4, x5, [x1]
+        sub x5, x1, #0xffd               // 0: ours
+        stp x5, x4, [x1]                 // 1 GiB (x4) and 2 GiB: memory, where there is any
         orr x4, x3, #0x80000000
         orr x5, x4, #0x40000000          // 3 GiB: the devices (GENET, the peripherals)
         orr x5, x5, #8
@@ -142,25 +143,6 @@ _start:
         isb
 .ifdef DEBUG
         dbg '\n'
+        b shaconst                       // (debug.s's code lies between)
 .endif
-        b setup
-
-// reset: the machine's end, from any state (MMU on or off; a fault's way here is `_start`):
-// it starts anew. A Pi: the watchdog, set to 10 ticks (150 us), and a full reset when it
-// runs out. virt: PSCI's SYSTEM_RESET. Never returns. On a Pi it ends in `park`, where the
-// other cores are from the start: waiting for nothing, for ever.
-reset:
-.if VIRT
-        movz w0, #0x0009
-        movk w0, #0x8400, lsl #16
-        smc #0
-        b .
-.else
-        li x0, PM_BASE
-        li w1, PM_PASS|10
-        str w1, [x0, #PM_WDOG]
-        add w1, w1, #0x20 - 10           // PM_PASS | 0x20: a full reset
-        str w1, [x0, #PM_RSTC]
-park:   wfe
-        b park
-.endif
+        // falls through to setup.s, the first of .text: `shaconst`, then `setup`
