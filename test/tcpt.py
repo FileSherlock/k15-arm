@@ -11,12 +11,14 @@ M32 = 0xffffffff
 MOCK = ["csum", "clock", "find", "hold", "ackno", "tnote", "tcp_seg", "ckx", "sm", "oohold", "ooent", "record",
         "hsnew", "hsbuf", "handshake", "respond", "tcp_send", "geom", "sendseg", "sendrun", "tarm"]
 def _keep(*regs, flags=0): return sum(1 << r for r in regs) | flags << 16
+X19 = 1 << 17                            # (in KEEP: the routine changes x19 too; test/drv.s)
 KEEP = dict(                             # which of x0-x15 each keeps, and (bit 16) the flags: as their headers say
     csum=_keep(1, 2, *range(7, 16)), clock=_keep(0, 1, 2, *range(5, 16), flags=1), find=_keep(0, 1, 2, 3),
     hold=_keep(0, 1, 2, 3, 5, 8, *range(10, 16)), ackno=_keep(*range(1, 16), flags=1), tnote=_keep(3, *range(8, 16)),
     ckx=_keep(0, 1, 2, 3, *range(5, 16)), sm=_keep(*range(16)), oohold=_keep(0, 4, *range(6, 14)),
     ooent=_keep(0, 1, 2, *range(4, 16)), record=_keep(0, 1, 2, 3), hsnew=_keep(0, 1, 2, 3, 4, *range(10, 16)),
-    hsbuf=_keep(*range(16)), respond=_keep(*range(1, 15)), geom=_keep(*range(8), 12), tarm=_keep(3, *range(8, 16)))
+    hsbuf=_keep(*range(16)), respond=_keep(*range(1, 15)), geom=_keep(*range(8), 12), tarm=_keep(3, *range(8, 16)),
+    tcp_seg=X19, tcp_send=X19, sendseg=X19, sendrun=X19)   # (seg.s, send.s: they change x19 too)
 ZF, CF = 1 << 30, 1 << 29                # the flags as ARM has them: eq, cs
 ARENA = 0x45000000                       # the test's own memory in the guest:
 SLA, HSA, OOA, TMA, TXA = ARENA, ARENA + 0x1000, ARENA + 0x3000, ARENA + 0x4000, ARENA + 0x5000
@@ -269,10 +271,9 @@ class Model:
         if s.slot[s.e.C_FLG] & s.e.F_SYN and s.c_ckx(): return "make"
         if s.edi == 0: return "ak"
         return "bare"
-    def L_bare(s):
+    def L_bare(s):                       # (tcp.asm: `ackno`, then `tcp_seg`; tcp.s: `tcp_send` of nothing, the same)
         s.ecx, s.eax, s.edx = 0, 0x10, s.Cg(s.e.C_SND, 4)
-        s.c_ackno()
-        s.c_seg()
+        s.c_send()
     def L_ak1(s):
         e = s.e
         s.Cw(e.C_ACK, 4, s.Cg(e.C_ACK, 4) + s.eax)
@@ -461,12 +462,12 @@ class Model:
         if ev & e.E_RTO: return "loss"
         if ev & e.E_DUP:
             if not s.eax: return "pump"
-            if sl[e.C_FLG] >= e.F_DUP3:
-                if s.eax > TXM: return "pump"
-                return "rtx" if s.win() >= s.eax else "pump"
-            sl[e.C_FLG] = sl[e.C_FLG] + e.F_DUP & 255
-            if s.eax <= 2 * TXM & M32 or sl[e.C_FLG] >= e.F_DUP3: return "loss"
-            return "pump"
+            if sl[e.C_FLG] < e.F_DUP3:
+                sl[e.C_FLG] = sl[e.C_FLG] + e.F_DUP & 255
+                if s.eax <= 2 * TXM & M32 or sl[e.C_FLG] >= e.F_DUP3: return "loss"
+                return "pump"
+            if s.eax <= TXM and s.win() >= s.eax: return "rtx"
+            # (if not, .Ltook goes on into .Ladv, which an ack that repeats leaves at P_ADV = 0)
         s.ecx = s.F(e.P_ADV, 4)
         if not s.ecx: return "pump"
         if sl[e.C_FLG] >= e.F_DUP3 and s.eax: return "rtx"
@@ -514,8 +515,7 @@ class Model:
             s.c_sseg("sendrun")
         if not s.fr[e.P_EV] & e.E_SENT and s.fr[e.P_EV] & e.E_ACK:
             s.ecx, s.eax, s.edx = 0, 0x10, s.Cg(e.C_SND, 4)
-            s.c_ackno()
-            s.c_seg()
+            s.c_send()                   # (as in L_bare)
         s.eax = s.V(e.TXEND)
         if sl[e.C_FL2] & e.F_FIN:
             if s.eax == s.Cg(e.C_ACK, 4): return "free"

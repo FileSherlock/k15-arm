@@ -467,7 +467,7 @@ tvec:   .rept 16
 // 16: x24; 32: there is no such record, the test ends: `ttcp`), those five, the flags, and
 // twice (address, value, bytes): so many bytes of the value are written there. Of x0-x15
 // and the flags, what the routine it stands for keeps (the i-th word at TMK + 0x200: bit n:
-// xn, bit 16: the flags) comes back as it was; all else that a routine may change by os.s's
+// xn, bit 16: the flags; bit 17: it changes x19 too) comes back as it was; all else that a routine may change by os.s's
 // convention (x0-x17, x29) comes back changed.
 // TMK: qwords: the next record, the log's end, `txbuf`'s frame, what `txgo` got (x2, x19),
 // `ttcp`'s stack; from 0x100: x0-x15, the flags and x30 as a call came with them.
@@ -525,7 +525,10 @@ tmock:  tmkat x17
         str x8, [x17, #0x120]
         orr x12, x12, #16
 1:      ldp x6, x7, [x14, #32]
-        tbz x5, #3, 1f
+        tbz x12, #17, 2f                 // (one that changes x19 too: junk there, unless given)
+        movz x19, #0xdead, lsl #16
+        movk x19, #19
+2:      tbz x5, #3, 1f
         mov x19, x6
 1:      tbz x5, #4, 1f
         mov x24, x7
