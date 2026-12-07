@@ -1513,7 +1513,7 @@ def request_records(sb, tab, js):
         i, j = regs(r, "record", 0xc0c0, at, 0xc2c2, n, s={24: sl})
         cs = record_m(sb, tab, b, rec[:n])
         r.call("tnop", dump=(sl, 128), want=bytes(b), name="record: " + name + ": the slot")
-        checks.append(lambda: bool(r.res[i][1] & C_) == cs and [reg(r, j)[x] for x in range(4)] == [0xc0c0, at, 0xc2c2, n]
+        checks.append(lambda: bool(r.res[i][1] & C_) == cs and reg(r, j)[3] == n
                       and kept(r, j) or fail("record: " + name))
         return b, sl, cs
     def ask(said, old=0, name=None, **f):

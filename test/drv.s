@@ -296,14 +296,15 @@ tgeom:  str x30, [sp, #-16]!
 tseekn: mov x9, x3
         b seekn
 // tpick: `pick` for response x0, with x1, x2 as they are, and x10 as `record` has it (or,
-// if x3 is not 0: for a site that is at x3): x0 = the form picked.
+// if x3 is not 0: for a site that is at x3): x0 = the form picked. (`pick` returns to x13.)
 tpick:  str x30, [sp, #-16]!
         mov x12, x0
         site x10, 4
         cbz x3, 1f
         add x10, x3, #4
-1:      bl pick
-        mov x0, x12
+1:      adr x13, 2f
+        b pick
+2:      mov x0, x12
         ldr x30, [sp], #16
         ret
 // The card's sending, for tests (in a test build virtio.s calls its own `vtxbuf`, `vtxgo`,

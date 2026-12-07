@@ -19,11 +19,10 @@
 // connection. cs: that can't be yet, because the client has not acknowledged all of the
 // response before: the record is then to be taken as not arrived (nothing has changed);
 // cc: done with it. C_ST is not 0 (`tcp` gives a connection's records to `handshake` until
-// it is). Keeps x0-x3 (`tcp` counts on them) and x19-x23; clobbers x4-x17, v0-v15 and the
-// other flags.
-record: stp x19, x30, [sp, #-48]!
-        stp x0, x1, [sp, #16]
-        stp x2, x3, [sp, #32]
+// it is). Keeps x3 (`tcp` counts on it) and x19-x23; clobbers x0-x2, x4-x17, x29, v0-v15
+// and the other flags.
+record: stp x3, x19, [sp, #-16]!
+        mov x29, x30                     // (which none of the routines it calls change)
         ldrb w4, [x1], #5
         sub w2, w3, #21                  // what it holds, between its header and its tag
         cmp w4, #23                      // application data: what everything encrypted says it is
@@ -44,19 +43,16 @@ record: stp x19, x30, [sp, #-48]!
         b.ne 6f                          // (an alert: the client is leaving)
         add x2, x1, x2
         ldr x4, [x1]                     // (its first bytes: 23 or the tag behind it, if it has so few)
-        mov w19, #0
+        movz x5, #0x4800, lsl #16        // "HEAD ", 3 bytes up (where lsl #24 moves the first 5
+        movk x5, #0x4145, lsl #32        // bytes of x4)
+        movk x5, #0x2044, lsl #48
+        cmp x5, x4, lsl #24
+        cset w19, eq                     // (1: only the head)
+        add x1, x1, x19
         li w5, 0x20544547                // "GET "
-        cmp w4, w5
-        b.eq 2f
-        movz x5, #0x4548                 // "HEAD "
-        movk x5, #0x4441, lsl #16
-        movk x5, #0x20, lsl #32
-        and x6, x4, #0xffffffffff
-        cmp x6, x5
-        b.ne 4f
-        mov w19, #0x8000                 // (only the head)
-        add x1, x1, #1
-2:      add x0, x27, #H_HOST - robase    // A request needs a Host line, and one without is told so
+        ccmp w4, w5, #4, ne
+        b.ne .Lr405
+        add x0, x27, #H_HOST - robase    // A request needs a Host line, and one without is told so
         bl pick_line                     // and closed (RFC 9112, 3.2)
         mov w12, #A_400
         b.ne 5f
@@ -94,8 +90,78 @@ record: stp x19, x30, [sp, #-48]!
 3:      add w5, w5, #1
         b 1b
 0:      ldurh w12, [x15, #-4]            // The response for that path. Of its forms, the one for
-        bl pick                          // this client: the header lines behind the path say which
-5:      orr w19, w19, w12
+        adr x13, 5f                      // this client: the header lines behind the path say which
+        // falls through
+
+// pick: w12 = the form of response w12 that the client who asks for it is to get. A file can
+// be in the site several times (tools/pack.py; its flags say how): as it is, and compressed,
+// for a client whose Accept-Encoding names the way (brotli before gzip); and behind each of
+// these, the answer for a client that has it already: one whose If-None-Match names its
+// ETag, which that answer has at a known place. The request's header lines are at x1, up to
+// x2; x10 = SITE + 4. (Header names are looked for at the start of a line, their letters
+// small or capital; what a name's line holds is looked through as far as it goes.)
+// Keeps x1-x3, x10, x19 up; clobbers x0, x4-x9, x11, x14-x17, v0-v4 and the flags. It
+// returns to x13, which its caller sets (`record` falls into it, behind which it lies).
+// (The response table is PICK_AT behind `pt`: x10 itself, if it is in reach, as it is
+// for a site of up to 128 paths.)
+.if AT_OFF + 8 < 4096
+  pt .req x10
+  .equ PICK_AT, AT_OFF - 4
+.else
+  pt .req x14
+  .equ PICK_AT, 0
+.endif
+pick:
+.if PICK_AT == 0
+        addc x14, x10, AT_OFF-4          // x14 = the response table
+.endif
+        add x15, pt, x12, lsl #4
+        ldrb w15, [x15, #PICK_AT + 12]   // w15 = what forms there are of it
+        tst w15, #6
+        b.eq 3f
+        add x0, x27, #H_AE - robase
+        bl pick_line
+        b.ne 3f
+        mov x11, x5                      // x11 = what the client accepts: brotli (if there is
+        add x0, x27, #T_BR - robase      // such a form), or else gzip?
+        tbnz w15, #2, 2f
+1:      add x0, x27, #T_GZ - robase
+2:      mov x5, x11
+        mov w4, #10
+        bl seek                          // (w9 = 2: brotli, 4: gzip)
+        ldr w7, [x5]                     // Named, and not as what the client does not want
+        li w8, 0x303d713b                // (";q=0" behind it)?
+        ccmp w7, w8, #4, eq
+        add w7, w12, #6                  // (brotli: four on; gzip: two on)
+        sub w7, w7, w9
+        csel w12, w7, w12, ne
+        b.ne 3f
+        tbnz w9, #1, 1b
+3:      tbz w15, #3, 4f
+        add x0, x27, #H_INM - robase
+        bl pick_line
+        b.ne 4f
+        add x7, pt, x12, lsl #4          // (the "not modified" of the form picked: the ETag in it)
+        ldr w0, [x7, #PICK_AT + 16]
+        add x0, pt, x0
+        addc x0, x0, ETAG_AT - AT_OFF + PICK_AT
+        mov w9, #ETAG_LEN
+        mov w4, #10
+        bl seekn
+        cinc w12, w12, eq
+4:      ret x13
+        .unreq pt
+.Lr405: sub x7, x1, #1                   // Not a request we answer. One that begins like a request
+1:      ldrb w8, [x7, #1]!               // (a method, which is any word, and a space: RFC 9110, 9.1)
+        cmp w8, #':'                     // is told so. A header's line is none: its word ends with
+        b.eq 6f                          // a colon. (What the record says ends before a byte 23,
+        cmp w8, #' '                     // so this ends there at the latest.)
+        b.hi 1b
+        ccmp x7, x1, #4, eq              // (a space, and not the first byte?)
+        b.eq 6f
+        mov w12, #A_405
+        // falls through
+5:      orr w19, w12, w19, lsl #15       // (C_AS: the head flag is bit 15)
         bl geom                          // x9 = the response table, w8 = TXN, w13 = TXEND
         ldp w5, w6, [x24, #C_SND]        // w5 = C_SND, w6 = C_ACK
         eor w6, w6, w13                  // Has the client all of the response before?
@@ -127,67 +193,8 @@ record: stp x19, x30, [sp, #-48]!
 1:      add w3, w3, #2                   // It counts
         str w3, [x24, #C_ST]
 9:      tst wzr, wzr                     // (cc)
-8:      ldp x0, x1, [sp, #16]
-        ldp x2, x3, [sp, #32]
-        ldp x19, x30, [sp], #48
-        ret
-4:      mov x7, x1                       // Not a request we answer. One that begins like a request
-1:      ldrb w8, [x7], #1                // (a method, which is any word, and a space: RFC 9110, 9.1)
-        cmp w8, #':'                     // is told so. A header's line is none: its word ends with
-        b.eq 6b                          // a colon. (What the record says ends before a byte 23,
-        cmp w8, #' '                     // so this ends there at the latest.)
-        b.hi 1b
-        sub x7, x7, x1
-        ccmp x7, #1, #4, eq              // (a space, and not the first byte?)
-        b.eq 6b
-        mov w12, #A_405
-        b 5b
-
-// pick: w12 = the form of response w12 that the client who asks for it is to get. A file can
-// be in the site several times (tools/pack.py; its flags say how): as it is, and compressed,
-// for a client whose Accept-Encoding names the way (brotli before gzip); and behind each of
-// these, the answer for a client that has it already: one whose If-None-Match names its
-// ETag, which that answer has at a known place. The request's header lines are at x1, up to
-// x2; x10 = SITE + 4. (Header names are looked for at the start of a line, their letters
-// small or capital; what a name's line holds is looked through as far as it goes.)
-// Keeps x1-x3, x10, x19 up; clobbers x0, x4-x9, x11, x13-x17, v0-v4 and the flags.
-pick:   mov x13, x30
-        addc x14, x10, AT_OFF-4          // x14 = the response table
-        add x15, x14, x12, lsl #4
-        ldrb w15, [x15, #12]             // w15 = what forms there are of it
-        tst w15, #6
-        b.eq 3f
-        add x0, x27, #H_AE - robase
-        bl pick_line
-        b.ne 3f
-        mov x11, x5                      // x11 = what the client accepts: brotli (if there is
-        add x0, x27, #T_BR - robase      // such a form), or else gzip?
-        tbnz w15, #2, 2f
-1:      add x0, x27, #T_GZ - robase
-2:      mov x5, x11
-        mov w4, #10
-        bl seek                          // (w9 = 2: brotli, 4: gzip)
-        ldr w7, [x5]                     // Named, and not as what the client does not want
-        li w8, 0x303d713b                // (";q=0" behind it)?
-        ccmp w7, w8, #4, eq
-        add w7, w12, #6                  // (brotli: four on; gzip: two on)
-        sub w7, w7, w9
-        csel w12, w7, w12, ne
-        b.ne 3f
-        tbnz w9, #1, 1b
-3:      tbz w15, #3, 4f
-        add x0, x27, #H_INM - robase
-        bl pick_line
-        b.ne 4f
-        add x7, x14, x12, lsl #4         // (the "not modified" of the form picked: the ETag in it)
-        ldr w0, [x7, #16]
-        add x0, x14, x0
-        addc x0, x0, ETAG_AT-AT_OFF
-        mov w9, #ETAG_LEN
-        mov w4, #10
-        bl seekn
-        cinc w12, w12, eq
-4:      ret x13
+8:      ldp x3, x19, [sp], #16
+        ret x29
 
 // pick_line: eq, and x5 = what follows the header name at x0 (a byte that says how many,
 // and so many bytes), if the request (x1 up to x2) has a line that begins with it; ne if
@@ -198,9 +205,9 @@ pick_line:
 // seek: eq if the bytes at x0 (the first says how many; `seekn`: the x9 > 0 bytes at x0) are
 // among those from x5 up to x2, before a byte w4 (a line's end; 0: none). The bytes at x5
 // count with their bit 5 set, so that a letter is found small or capital (and a line end as
-// the "*" the header names begin with). If found: x5 = behind them. No byte from x2 on is
-// compared (up to 16 behind it are read). Gives w9 = how many they are; clobbers x0
-// (`seek`), x6-x8, x17, v0-v4 and the flags, and nothing else.
+// the "*" the header names begin with). If found: x5 = behind them (if not: anything). No
+// byte from x2 on is compared (up to 16 behind it are read). Gives w9 = how many they are;
+// clobbers x0 (`seek`), x6-x8, x17, v0-v4 and the flags, and nothing else.
 // The places where their first byte is, or the line's end, are looked for 16 at a time.
 seek:   ldrb w9, [x0], #1
 seekn:  sub x6, x2, x9                   // (the last place where they could begin)
@@ -214,17 +221,14 @@ seekn:  sub x6, x2, x9                   // (the last place where they could beg
         orr v0.16b, v0.16b, v4.16b
         shrn v0.8b, v0.8h, #4            // (four bits for each place)
         fmov x7, d0
-        cbnz x7, 2f
-        add x5, x5, #16                  // none of the sixteen
-        cmp x5, x6
-        b.ls 1b
-2:      rbit x7, x7                      // (none at all: 16 on again, still behind the last)
+        rbit x7, x7
         clz x7, x7
-        add x5, x5, x7, lsr #2           // the first of them
+        add x5, x5, x7, lsr #2           // the first of them (none: 16 on)
         cmp x5, x6
-        b.hi 9f                          // (ne)
+        b.hi 9f                          // (behind the last: ne)
+        tbnz w7, #6, 1b                  // (none of the sixteen)
         mov x7, x9
-3:      cbz x7, 4f                       // All of them here? (the first, too: it may have been
+3:      cbz x7, 9f                       // All of them here? (the first, too: it may have been
         sub x7, x7, #1                   // the line's end that stopped us)
         ldrb w8, [x5, x7]
         ldrb w17, [x0, x7]
@@ -233,7 +237,6 @@ seekn:  sub x6, x2, x9                   // (the last place where they could beg
         b.eq 3b
         ldrb w8, [x5], #1                // Not here. On, unless this is the line's end
         eor w8, w8, w4
-        cbnz w8, 1b
-9:      ret                              // (ne)
-4:      add x5, x5, x9                   // (eq)
+        cbnz w8, 1b                      // (ne, as the comparison left it)
+9:      add x5, x5, x9                   // (eq: behind them; ne: anywhere)
         ret

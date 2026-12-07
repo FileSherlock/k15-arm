@@ -16,7 +16,7 @@ KEEP = dict(                             # which of x0-x15 each keeps, and (bit 
     csum=_keep(1, 2, *range(7, 16)), clock=_keep(0, 1, 2, *range(5, 16), flags=1), find=_keep(0, 1, 2, 3),
     hold=_keep(0, 1, 2, 3, 5, 8, *range(10, 16)), ackno=_keep(*range(1, 16), flags=1), tnote=_keep(3, *range(8, 16)),
     ckx=_keep(0, 1, 2, 3, *range(5, 16)), sm=_keep(*range(16)), oohold=_keep(0, 4, *range(6, 14)),
-    ooent=_keep(0, 1, 2, *range(4, 16)), record=_keep(0, 1, 2, 3), hsnew=_keep(0, 1, 2, 3, 4, *range(10, 16)),
+    ooent=_keep(0, 1, 2, *range(4, 16)), record=_keep(3), hsnew=_keep(0, 1, 2, 3, 4, *range(10, 16)),
     hsbuf=_keep(*range(16)), respond=_keep(*range(1, 15)), geom=_keep(*range(8), 12), tarm=_keep(3, *range(8, 16)),
     tcp_seg=X19, tcp_send=X19, sendseg=X19, sendrun=X19)   # (seg.s, send.s: they change x19 too)
 ZF, CF = 1 << 30, 1 << 29                # the flags as ARM has them: eq, cs

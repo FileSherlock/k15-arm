@@ -127,10 +127,10 @@ handshake:
         b.ne .Lh_no                      // not fit their one byte; and the message is as long
                                          // as it says, which is what the record holds: 01, and
                                          // in three bytes its length without these four)
-        mov w3, #0x2f02                  // (47, "illegal parameter": of compression methods
-        ldrh w6, [x9, #2]                // there is one, none: 01 00, RFC 8446, 4.1.2. TLS 1.3
-        cmp w6, #1                       // is among the client's versions, so it has
-        b.ne .Lh_no                      // extensions, and x9 + 2 is where these are)
+        ldrh w6, [x9, #2]                // (47, "illegal parameter": of compression methods
+        cmp w6, #1                       // there is one, none: 01 00, RFC 8446, 4.1.2. TLS 1.3
+        b.ne .Lh_47                      // is among the client's versions, so it has
+                                         // extensions, and x9 + 2 is where these are)
         mov w3, #0x2802                  // (40)
 1:      ldrh w6, [x12, #2]!              // Ours, 13 01 (AES-128-GCM), among the client's cipher
         cmp x12, x9                      // suites (two bytes each, from behind their length up
@@ -151,8 +151,29 @@ handshake:
         sub x2, x21, x22
         bl sha256
         mov x0, x21                      // (made where a ServerHello is, and sent as one is,
-        bl hrrmsg                        // with nothing behind it to seal: x22 is still the
-        b .Lh_send                       // ClientHello, before it)
+        adr x30, .Lh_send                // with nothing behind it to seal: x22 is still the
+        // falls through to `hrrmsg`, which returns to .Lh_send (ClientHello, before it)
+
+// hrrmsg: a HelloRetryRequest for the ClientHello at x22, to x0 (which moves on): a
+// ServerHello as we make them (`shello`), but with the random that says what it is,
+// SHA-256("HelloRetryRequest"), and of the key share only the group we want one for.
+// Keeps x18 and up but x29; clobbers x1-x17, x29, v0-v3, the flags; two bytes behind where
+// x0 ends are written too. (k15's takes the ClientHello in rsi; nothing outside this file
+// calls it.)
+hrrmsg: mov x29, x30
+        add x0, x0, #6                   // (behind the type, length and version)
+        add x1, x27, #L_HRR - robase
+        mov x2, #17
+        bl sha256
+        mov w6, #52 << 24
+        bl shello
+        sturb w3, [x0, #-5]              // two bytes of key share (w3: `shello`),
+        mov w3, #12
+        sturb w3, [x0, #-15]             // twelve of extensions,
+        sub x0, x0, #2                   // and no key's length behind the group
+        ret x29
+
+.Lh_47: mov w3, #0x2f02                  // (47)
 .Lh_no: strh w3, [x21]                   // An alert: its two bytes, where a ServerHello is
         ldrb w4, [x24, #C_FLG]           // made, go out as that does (and as little behind
         orr w4, w4, #F_CLOSED            // them), but in a record of alerts: 15 03 03 00 02
@@ -171,8 +192,7 @@ handshake:
         bl shello                        // extensions, the key share's header ...
         mov x1, x11
         bl xdh                           // ... + our key share; R_X = the shared secret
-        mov w3, #0x2f02                  // (47)
-        b.eq .Lh_no
+        b.eq .Lh_47
         and w4, w19, #0xf0               // Nothing that comes now fails: C_FL2's low four bits
         strb w4, [x24, #C_FL2]           // go (the window's shift stays)
         mov x4, x0                       // the ServerHello's end (`copy` keeps x4). Behind it:
@@ -300,25 +320,6 @@ kx1:    add x3, x28, #K + S_TH
 // hm32: `hmac` of the 32 bytes at x1 (x0, x19 and what it gives: as `hmac`).
 hm32:   mov x2, #32
         b hmac
-
-// hrrmsg: a HelloRetryRequest for the ClientHello at x22, to x0 (which moves on): a
-// ServerHello as we make them (`shello`), but with the random that says what it is,
-// SHA-256("HelloRetryRequest"), and of the key share only the group we want one for.
-// Keeps x18 and up but x29; clobbers x1-x17, x29, v0-v3, the flags; two bytes behind where
-// x0 ends are written too. (k15's takes the ClientHello in rsi; nothing outside this file
-// calls it.)
-hrrmsg: mov x29, x30
-        add x0, x0, #6                   // (behind the type, length and version)
-        add x1, x27, #L_HRR - robase
-        mov x2, #17
-        bl sha256
-        mov w6, #52 << 24
-        bl shello
-        sturb w3, [x0, #-5]              // two bytes of key share (w3: `shello`),
-        mov w3, #12
-        sturb w3, [x0, #-15]             // twelve of extensions,
-        sub x0, x0, #2                   // and no key's length behind the group
-        ret x29
 
 // shello: a ServerHello but for its random and its key: x0 = behind the random (38 bytes
 // into the message), x22 = the ClientHello, w6 = the message's length without its first
