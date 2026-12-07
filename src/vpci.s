@@ -227,14 +227,14 @@ vtell:  dmb ish                          // (what we wrote is there before we re
 // the top down. When there are none, the buffer is the generator's, and is waited for; when
 // it has given its last, it goes back to the generator, to be filled again while we use
 // them. A buffer that comes back with less than 8 bytes is the machine's end. Clobbers
-// x5-x7 and the flags.
+// x5, x6 and the flags (`rand` keeps x7).
 .macro vdraw
         add x5, x28, #0x400, lsl #12     // the generator's queue's megabyte (x19 + 2 MiB at boot)
         ldr w6, [x28, #VRNN]             // bytes of its buffer not yet taken
         cbnz w6, 2f
 1:      ldrh w6, [x5, #Q_USED + 2]       // none: until its used idx is our avail idx
-        ldrh w7, [x5, #Q_AVAIL + 2]
-        cmp w6, w7
+        ldrh w4, [x5, #Q_AVAIL + 2]
+        cmp w6, w4
         b.ne 1b
         dmb ishld
         ldr w6, [x5, #Q_USED + 8]        // the bytes it wrote (at the buffer's start)
@@ -246,12 +246,12 @@ vtell:  dmb ish                          // (what we wrote is there before we re
         add x4, x4, x6
         ldur x4, [x4, #-Q_HDR]
         cbnz w6, 3f
-        ldrh w7, [x5, #Q_AVAIL + 2]      // the last: the buffer goes back
-        add w7, w7, #1
+        ldrh w6, [x5, #Q_AVAIL + 2]      // the last: the buffer goes back
+        add w6, w6, #1
         dmb ish
-        strh w7, [x5, #Q_AVAIL + 2]
-        ldr x7, [x5, #Q_NOTE]
+        strh w6, [x5, #Q_AVAIL + 2]
+        ldr x6, [x5, #Q_NOTE]
         dmb ish
-        strh wzr, [x7]                   // (queue 0)
+        strh wzr, [x6]                   // (queue 0)
 3:
 .endm

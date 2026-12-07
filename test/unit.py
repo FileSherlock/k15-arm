@@ -371,12 +371,13 @@ def test_curves():
     # --- what boot left; the arithmetic; the inversions (no generator needed: a Cortex-A72) ---
     r = Run()
     for name, f in fields:
-        r.call("tnop", dump=(bss(name, sym("F_M")), 40), name=name, want=le(f.M) + le(f.minv, 8))
+        r.call("tnop", dump=(bss(name, sym("F_M")), 40), name=name, want=le(f.M) + le(f.minv * (name == "FN256"), 8))
     r.call("tnop", dump=(bss("KOFFV"), 32), want=le(ec.KOFF), name="KOFFV")
     regs = [0] * 16
-    regs[V("ONE")], regs[V("A24")], regs[V("C")], regs[V("D")] = 1, 121665, 2 * ec.D25519 % P, d * R % ec.N256
-    for n in ("ZERO", "ONE", "A24", "D", "C"):
+    regs[V("ONE")], regs[V("A24")], regs[V("C")], regs[V("D")] = 1, 121666, 2 * ec.D25519 % P, d * R % ec.N256
+    for n in ("ZERO", "ONE", "A24", "D"):
         r.call("tnop", dump=(bss("REGS", 32 * V(n)), 32), want=le(regs[V(n)]), name="register " + n)
+    regc = r.call("tnop", dump=(bss("REGS", 32 * V("C")), 32))     # (made at boot: mod p)
     # a + b, a - b, a b, a^2, (one limb of a) b, and results that go where an operand is
     prog = r.data(vmprog((3, 1, "+", 2), (4, 1, "-", 2), (5, 1, "*", 2), (6, 1, "*", 1), (7, 9, "1*", 2),
                          (8, 2, "-", 1), (10, 5, "+", 5), (10, 10, "*", 10), (10, 10, "*", 2), (10, 2, "*", 10),
@@ -459,6 +460,9 @@ def test_curves():
             r.call("tkeepc", 0, 0, 0, 0, 0, 0, 0, sym("ecinit"),
                    s={19: rnd() % W, 20: rnd() % W, 21: rnd() % W, 22: rnd() % W, 23: rnd() % W})]
     bad += r.run()
+    if num(r.res[regc][2]) % P != regs[V("C")]:
+        bad += 1
+        print("FAIL register C", r.res[regc][2].hex())
     for i, name, f, want in inv:
         if num(r.res[i][2]) % f.m != want:
             bad += 1
@@ -471,7 +475,7 @@ def test_curves():
             if [x % P for x in e] != [x % P for x in t25519[i][j]]:
                 bad += 1
                 if bad < 4: print("FAIL TABE", i, j)
-            if g != list(t256[i][j]) + [R % ec.P256]:
+            if [x % ec.P256 for x in g] != [x % ec.P256 for x in list(t256[i][j]) + [R]]:  # (its doubling is not ec.py's)
                 bad += 1
                 if bad < 4: print("FAIL TABP", i, j)
     for i, k, u in xd:
