@@ -23,6 +23,15 @@
 // fault: where `_start` sends a fault in a DEBUG build: "!" and the fault's ESR_EL2, ELR_EL2
 // and FAR_EL2 (what it was, where, and at which address), then `reset`.
 fault:  dbg '!'
+.if HZ
+        mrs x0, esr_el1                  // (hz: EL1)
+        bl dbgx
+        dbg ' '
+        mrs x0, elr_el1
+        bl dbgx
+        dbg ' '
+        mrs x0, far_el1
+.else
         mrs x0, esr_el2
         bl dbgx
         dbg ' '
@@ -30,6 +39,7 @@ fault:  dbg '!'
         bl dbgx
         dbg ' '
         mrs x0, far_el2
+.endif
         bl dbgx
         dbg '\n'
         b reset

@@ -33,7 +33,11 @@ reset:
 .if VIRT
         movz w0, #0x0009
         movk w0, #0x8400, lsl #16
+.if HZ
+        hvc #0                           // (hz: EL1, under KVM)
+.else
         smc #0
+.endif
         b .
 .else
         li x0, PM_BASE

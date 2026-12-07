@@ -157,7 +157,9 @@ sign:   mov x16, x30
 // proves nothing. The first is compared with zero, which is what a generator stuck there
 // would say.)
 rand:
-.if VIRT
+.if HZ
+        vdraw                            // (vpci.s: virtio-rng's buffer)
+.elseif VIRT
         mrs x4, s3_3_c2_c4_0             // RNDR (eq: it has none just now)
         b.eq rand
 .else

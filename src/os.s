@@ -431,12 +431,18 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
 .include "debug.s"              // (make DEBUG=1: `dbg`, `dbgx`; nothing of it in other builds)
 .endif
 .section .text.start, "ax"
+.if HZ
+.include "hzstart.s"            // (PLAT=hz: EL1, behind an Image header)
+.else
 .include "start.s"
+.endif
 
 .section .text, "ax"
 .include "setup.s"
 .include "poll.s"
-.if VIRT
+.if HZ
+.include "vpci.s"               // (PLAT=hz: virtio on PCIe, and the generator for `rand`)
+.elseif VIRT
 .include "virtio.s"
 .else
 .include "genet.s"

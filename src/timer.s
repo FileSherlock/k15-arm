@@ -231,7 +231,11 @@ tidle:  mov x17, x30
 // clock: w4 (and TNOW) = the time in ticks of 1/2048 s: the processor's counter by CNTDIV
 // (what it counts in a tick: `tables`; x4 has the bits above it too); NOW = the time in
 // units of 64 s. Keeps all but x3 and x4 (the flags too).
+.if HZ
+clock:  mrs x4, cntvct_el0               // (hz: the virtual one, under KVM)
+.else
 clock:  mrs x4, cntpct_el0
+.endif
         ldr x3, [x28, #CNTDIV]
         udiv x4, x4, x3
         str w4, [x28, #TNOW]

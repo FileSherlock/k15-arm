@@ -1,6 +1,7 @@
-# k15-arm: PLAT=rpi4 (default) or virt. V=1 shows per-routine byte sizes.
+# k15-arm: PLAT=rpi4 (default), virt, or hz (a Hetzner Cloud ARM64 server: QEMU's virt
+# under KVM, EL1, virtio over PCI; tools/hz.sh). V=1 shows per-routine byte sizes.
 PLAT ?= rpi4
-B    ?= build
+B    ?= $(if $(filter hz,$(PLAT)),build-hz,build)
 T    := toolchain/usr
 export LD_LIBRARY_PATH := $(CURDIR)/$(T)/lib/x86_64-linux-gnu
 # (toolchain/usr: binutils unpacked here; otherwise the system's aarch64-linux-gnu-*)
@@ -12,7 +13,8 @@ SRC  := $(wildcard src/*.s) $(wildcard src/*.inc) $(wildcard test/*.s)
 TEST ?= 0
 # DEBUG=1: src/debug.s (`dbg`, `dbgx`: the serial line) and what the sources say .ifdef DEBUG.
 ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
-	--defsym VIRT=$(if $(filter virt,$(PLAT)),1,0) -I src -I $(B) -I test
+	--defsym VIRT=$(if $(filter virt hz,$(PLAT)),1,0) --defsym HZ=$(if $(filter hz,$(PLAT)),1,0) \
+	-I src -I $(B) -I test
 # make CAP=n: no more than n slots in each connection table (to test full ones). TSHARE=n:
 # the TLS table gets 1/2^n of the tables' memory (3). IDLE=n: see os.s. DEBUG=1: see above. (Said to make, not
 # found in the environment; $(B)/opts changes when they do.)

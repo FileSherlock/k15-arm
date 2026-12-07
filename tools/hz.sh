@@ -1,0 +1,74 @@
+#!/bin/sh
+# hz.sh [deploy | wait | check | all]: the PLAT=hz image on the Hetzner Cloud ARM64 server it
+# is made for (a CAX11: QEMU's virt machine under KVM, entered at EL1, its cards virtio on
+# PCIe). The server runs Debian, which the image replaces by kexec; a reset (PSCI's
+# SYSTEM_RESET, which is what a fault ends in, or `hcloud server reset <name>`) brings
+# Debian back.
+#   deploy  builds `make PLAT=hz B=build-hz IP=$HZ NAME=$HZ CERT=cert-hz` (a private CA and
+#           a leaf for that address, made in cert-hz/ the first time), copies the image to
+#           root@$HZ (ssh with $KEY), installs kexec-tools there if it is not, loads the
+#           image (-i: purgatory would hash all RAMSZ of it with the caches off) and
+#           executes it, behind ssh's back
+#   wait    until port 443 answers (90 s at most)
+#   check   tools/smoke.py, and from k15 (K15, default ../k15: copies of its tools, told
+#           where the server is and what its page is) abuse.py, hellofuzz.py (2000), load.py
+#           seq 100 and burst 32,64, and sitecheck.py quick if the site is k15's test site
+#   all     (the default) all three
+# Environment: HZ (49.12.20.43), KEY (~/.ssh/hetzner), B (build-hz), CERT (cert-hz), SITE
+# (www; k15's test site: python3 -B ../k15/tools/mksite.py build-hz/www 1, SITE=build-hz/www).
+# `check` takes PORT and HPORT too (443, 80): HZ=127.0.0.1 PORT=9443 HPORT=9080 B=build-hzq
+# checks the image of tools/run-hz.sh.
+cd "$(dirname "$0")/.." || exit 1
+HZ=${HZ:-49.12.20.43}
+KEY=${KEY:-$HOME/.ssh/hetzner}
+export B=${B:-build-hz}
+K15=$(cd "${K15:-../k15}" && pwd) || exit 1
+SSH="ssh -i $KEY -o BatchMode=yes -o ConnectTimeout=10"
+
+deploy() {
+    make -s PLAT=hz B="$B" IP="$HZ" NAME="$HZ" CERT="${CERT:-cert-hz}" || exit 1
+    scp -q -i "$KEY" -o BatchMode=yes "$B/kernel8.img" "root@$HZ:/root/k15.img" || exit 1
+    $SSH "root@$HZ" 'command -v kexec >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q kexec-tools >/dev/null
+        kexec -i -l /root/k15.img || exit 1
+        nohup sh -c "sleep 1; kexec -e" </dev/null >/dev/null 2>&1 &' || exit 1
+    echo "deployed: $B/kernel8.img to $HZ"
+}
+
+wait443() {
+    n=0
+    until python3 -c "import socket,sys; socket.create_connection(('$HZ', 443), 2).close()" 2>/dev/null; do
+        n=$((n + 2)); [ $n -ge 90 ] && { echo "$HZ:443 does not answer"; exit 1; }
+        sleep 2
+    done
+    echo "$HZ:443 answers"
+}
+
+check() {
+    T=$(mktemp -d) && mkdir -p "$T/tools" "$T/www" || exit 1
+    trap 'rm -rf "$T"' EXIT
+    for f in tlsclient abuse load hellofuzz sitecheck; do cp "$K15/tools/$f.py" "$T/tools/"; done
+    sed -i 's/^HOST = "127.0.0.1"$/HOST = os.environ.get("HOST", "127.0.0.1")/' "$T/tools/abuse.py" "$T/tools/load.py"
+    sed -i 's/^EXPECT = open(os.path.join(BUILD, /EXPECT = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), /' "$T/tools/abuse.py"
+    S=$(sed -n 1p "$B/site.conf")                       # the site: its index.html is what
+    cp "$S/index.html" "$T/www/"                        # abuse.py and load.py expect at /
+    AB=$(cd "$B" && pwd) P=${PORT:-443} H=${HPORT:-80}
+    r=0
+    python3 -B tools/smoke.py "$HZ" $P $H || r=1
+    (cd "$T" && B=$AB HOST=$HZ PORT=$P HPORT=$H python3 -B tools/abuse.py) || r=1
+    (cd "$T" && B=$AB HOST=$HZ PORT=$P SRC=0.0.0.0 python3 -B tools/hellofuzz.py 2000) || r=1
+    (cd "$T" && B=$AB HOST=$HZ PORT=$P python3 -B tools/load.py seq 100) || r=1
+    (cd "$T" && B=$AB HOST=$HZ PORT=$P python3 -B tools/load.py burst 32,64) || r=1
+    if [ -f "$S/big.bin" ]; then
+        (cd "$T" && B=$AB HOST=$HZ PORT=$P python3 -B tools/sitecheck.py quick) || r=1
+    fi
+    [ $r = 0 ] && echo "all checks passed on $HZ" || echo "some checks FAILED on $HZ"
+    return $r
+}
+
+case ${1:-all} in
+    deploy) deploy ;;
+    wait) wait443 ;;
+    check) check ;;
+    all) deploy; wait443; check ;;
+    *) sed -n '2,/^cd /p' "$0" | sed '$d'; exit 1 ;;
+esac

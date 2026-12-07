@@ -1,8 +1,10 @@
-// plat.inc: hardware addresses for BCM2711 (Pi 4, VIRT=0) vs QEMU virt (VIRT=1), and macros.
+// plat.inc: hardware addresses for BCM2711 (Pi 4, VIRT=0) vs QEMU virt (VIRT=1; and HZ=1
+// on a Hetzner server: the same machine under KVM, its cards on PCIe), and macros.
 
 .if VIRT
   .equ UART,    0x09000000          // PL011
   .equ VIRTIO,  0x0a000000          // virtio-mmio slots (0x200 each)
+  .equ ECAM,    0x4010000000        // PCIe configuration: bus << 20 | device << 15 | function << 12
 .else
   .equ MBOX,    0xfe00b880          // VideoCore mailbox 0
   .equ PM_BASE, 0xfe100000          // watchdog / power management (PM_RSTC=0x1c, PM_WDOG=0x24)
