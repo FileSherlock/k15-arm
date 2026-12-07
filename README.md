@@ -17,7 +17,7 @@ Needs `aarch64-linux-gnu-` binutils, Python 3 with `cryptography`, and a checkou
 ```bash
 make IP=192.168.1.50 NAME=example.org SITE=www   # -> build/kernel8.img for the Pi 4
 make PLAT=virt B=build-virt                      # the QEMU image
-make PLAT=hz IP=49.12.20.43 NAME=49.12.20.43 CERT=cert-hz   # -> build-hz/, for the server
+make PLAT=hz IP=203.0.113.7 NAME=203.0.113.7 CERT=cert-hz   # -> build-hz/, for the server
 ```
 
 ## Run
@@ -27,7 +27,7 @@ tools/run.sh             # QEMU: https://127.0.0.1:8443/, http://127.0.0.1:8080/
 python3 tools/smoke.py   # end-to-end check, from another terminal
 make test                # unit tests in QEMU
 tools/run-hz.sh          # the hz image in QEMU as the server has it: 127.0.0.1:9443, :9080
-tools/hz.sh              # the hz image on the server (kexec, as root over ssh), then checks
+HZ=203.0.113.7 tools/hz.sh   # the hz image on that server (kexec, as root over ssh), then checks
 ```
 
 On a Pi 4: copy `start4.elf`, `fixup4.dat` and `bcm2711-rpi-4-b.dtb` from
@@ -39,3 +39,10 @@ arm_64bit=1
 kernel=kernel8.img
 enable_uart=1
 ```
+
+On Hetzner Cloud: a CAX server (ARM64) with Debian and your SSH key for root.
+`HZ=<its IPv4> tools/hz.sh` builds the image for that address, starts it from Debian by
+kexec and checks it; `hcloud server reset <name>` brings Debian back. Measured on a CAX11
+(2026-12-07, from a CAX21 in the same location): about 3,800 TLS handshakes a second (with
+the client's four cores nearly busy), 34,000 plain HTTP connections a second, 91,000
+requests a second on kept-alive connections, 20,000 connections open at once.

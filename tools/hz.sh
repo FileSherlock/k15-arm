@@ -14,12 +14,14 @@
 #           where the server is and what its page is) abuse.py, hellofuzz.py (2000), load.py
 #           seq 100 and burst 32,64, and sitecheck.py quick if the site is k15's test site
 #   all     (the default) all three
-# Environment: HZ (49.12.20.43), KEY (~/.ssh/hetzner), B (build-hz), CERT (cert-hz), SITE
-# (www; k15's test site: python3 -B ../k15/tools/mksite.py build-hz/www 1, SITE=build-hz/www).
+# Environment: HZ (the server's IPv4 address: there is no default), KEY (~/.ssh/hetzner),
+# B (build-hz), CERT (cert-hz), SITE (www; k15's test site: python3 -B ../k15/tools/mksite.py
+# build-hz/www 1, SITE=build-hz/www).
 # `check` takes PORT and HPORT too (443, 80): HZ=127.0.0.1 PORT=9443 HPORT=9080 B=build-hzq
 # checks the image of tools/run-hz.sh.
 cd "$(dirname "$0")/.." || exit 1
-HZ=${HZ:-49.12.20.43}
+case ${1:-all} in deploy|wait|check|all) ;; *) sed -n '2,/^cd /p' "$0" | sed '$d'; exit 1 ;; esac
+HZ=${HZ:?the address of the server}
 KEY=${KEY:-$HOME/.ssh/hetzner}
 export B=${B:-build-hz}
 K15=$(cd "${K15:-../k15}" && pwd) || exit 1
@@ -70,5 +72,4 @@ case ${1:-all} in
     wait) wait443 ;;
     check) check ;;
     all) deploy; wait443; check ;;
-    *) sed -n '2,/^cd /p' "$0" | sed '$d'; exit 1 ;;
 esac
