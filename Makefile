@@ -17,9 +17,11 @@ ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
 	-I src -I $(B) -I test
 # make CAP=n: no more than n slots in each connection table (to test full ones). TSHARE=n:
 # the TLS table gets 1/2^n of the tables' memory (3). IDLE=n: see os.s. DEBUG=1: see above. RACE=n (tests): the
-# timer stops in the middle of a connection it has in hand (timer.s, tools/racetest.sh). (Said to make, not
-# found in the environment; $(B)/opts changes when they do.)
-OPTS := $(strip $(foreach v,CAP TSHARE IDLE DEBUG RACE,$(if $(filter command line,$(origin $(v))),--defsym $(v)=$($(v)))))
+# timer stops in the middle of a connection it has in hand (timer.s, tools/racetest.sh). NOTSO=1 (virt, hz): the
+# card is never asked to cut frames into segments, and the image has nothing of that (os.s: TSO); BIGSH=n (tests):
+# a processor has 2^n frames for it to cut (3); KEYLIFE, WIN, DHMAX: see os.s. (Said to make, not found in the
+# environment; $(B)/opts changes when they do, or when PLAT or TEST does: a directory's image is made anew.)
+OPTS := $(strip $(foreach v,CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX,$(if $(filter command line,$(origin $(v))),--defsym $(v)=$($(v)))))
 ASFLAGS += $(OPTS)
 
 all: $(B)/kernel8.img
@@ -103,7 +105,7 @@ $(B)/ip6: FORCE
 	@printf '%s' '$(IP6)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
 $(B)/opts: FORCE
 	@mkdir -p $(B)
-	@printf '%s' '$(OPTS)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
+	@printf '%s' 'PLAT=$(PLAT) TEST=$(TEST) $(OPTS)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
 $(B)/names.conf: FORCE
 	@mkdir -p $(B)
 	@echo '$(NAME) $(SAN)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
@@ -142,12 +144,19 @@ dis: all
 # (The image they are in serves test/www: files of every kind the packer tells apart.)
 # Twice: the smallest image (an address of its own, no IPv6), and the one that has
 # everything (no address: DHCP; and an IPv6 address), where the same must hold and more.
+# Those two are for a card that cuts frames into segments (TSO). The Pi's is none, so the
+# groups whose code is another without it run in two images more, built with NOTSO=1.
 TESTIP := 10.0.2.15
+NOTSOG := virtio seg send tcp tcpnet ip6
 test:
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
 	python3 test/unit.py build-test $(ARGS)
 	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15
 	python3 test/unit.py build-testx $(ARGS)
+	@$(MAKE) --no-print-directory B=build-testn PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) NOTSO=1
+	python3 test/unit.py build-testn $(or $(ARGS),$(NOTSOG))
+	@$(MAKE) --no-print-directory B=build-testnx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15 NOTSO=1
+	python3 test/unit.py build-testnx $(or $(ARGS),$(NOTSOG))
 
 # Instructions the hot routines take (test/bench.py: QEMU counts them), in the image `make test` makes.
 bench:

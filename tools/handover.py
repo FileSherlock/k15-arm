@@ -2,9 +2,8 @@
 """handover.py TARGET [ROUNDS [KEEPERS [NEW]]]: slots changing hands between processors, by
 real clients, against an image built with CAP=32 IDLE=1 (32 slots a table; "long quiet" is
 two minutes). On a real machine: tools/hzload.sh handover. In QEMU:
-    make PLAT=virt B=build-ho IP=10.0.2.15 CAP=32 IDLE=1
-    cd build-ho && ln -sfn ../www www && SMP=4 B=build-ho unshare -Urn ../tools/tap.sh \
-        python3 ../tools/handover.py 10.0.2.15 1
+    make PLAT=virt B=build-ho IP=10.0.2.15 CAP=32 IDLE=1 SITE=www
+    SMP=4 B=build-ho unshare -Urn tools/tap.sh python3 tools/handover.py 10.0.2.15 1
 (tools/racetest.sh stops the timer at the very point; this is the whole of it, unhelped.)
 
 KEEPERS connections fetch the page and go quiet for QUIET seconds (135); then, at one
@@ -12,7 +11,8 @@ instant, each of them asks again while NEW fresh clients come for the same slots
 is either served what it asked for or finds its connection gone; a new client is served or
 gets no slot. What must never be: a body that is not the page, or a record that does not
 open (another connection's key or numbers). B: where name and ca.pem are (default b, or
-the build directory); the page is www/index.html, from where this is run."""
+the build directory; an empty ca.pem: a real certificate); the page is www/index.html,
+from where this is run."""
 import os, socket, ssl, sys, threading, time
 
 T = sys.argv[1]
@@ -20,7 +20,7 @@ ROUNDS, KEEP, NEW = (int(a) for a in (sys.argv[2:] + ["4", "32", "96"][len(sys.a
 B = os.environ.get("B", "b")
 NAME = open(B + "/name").read().strip()
 PAGE = open("www/index.html", "rb").read()
-CTX = ssl.create_default_context(cafile=B + "/ca.pem")
+CTX = ssl.create_default_context(cafile=B + "/ca.pem" if os.path.getsize(B + "/ca.pem") else None)
 CTX.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)      # (the test CA has no key identifiers)
 REQ = b"GET / HTTP/1.1\r\nHost: " + NAME.encode() + b"\r\n\r\n"
 QUIET = float(os.environ.get("QUIET", "135"))

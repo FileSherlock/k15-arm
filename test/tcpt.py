@@ -36,6 +36,8 @@ class Env:
             setattr(e, n, 0x0f02000a if n == "OURIP" and n not in U.SYM else U.sym(n))   # gives it MYIP)
         e.BSS, e.FRA, e.OBA, e.SYNOPT = U.BSS, U.BSS + e.FR_OFF, U.BSS + e.OB, U.ro("SYNOPT")
         e.DHCP = "dhcp" in U.SYM         # (and then UDP goes to `dhcp`, which is the image's own here)
+        e.TSO = U.sym("TSO") if "TSO" in U.SYM else None   # (an image for a card that cuts frames: where it says so)
+        e.V6 = "tcp6" in U.SYM           # (and then it says so of IPv4 and IPv6 apart: os.s)
         e.TMKA = U.IN + 0xff000
 
 def be16(b, o): return b[o] << 8 | b[o + 1]
@@ -458,8 +460,8 @@ class Model:
         s.fr[s.e.P_EV] |= s.e.E_ACK
         return "tx"
     def win(s): return be16(s.fr, s.e.P_WIN) << (s.slot[s.e.C_FL2] >> 4) & M32
-    def c_sseg(s, name):                 # sendseg, sendrun: from sequence number eax
-        s.call(name, dict(x4=s.eax, x24=s.ebp), pokes=s.pokes(name))
+    def c_sseg(s, name, cuts=None):      # sendseg, sendrun: from sequence number eax (sendrun, TSO: x0: the card cuts)
+        s.call(name, dict(x4=s.eax, x24=s.ebp) if cuts is None else dict(x0=cuts, x4=s.eax, x24=s.ebp), pokes=s.pokes(name))
     def L_tx(s):
         e, sl = s.e, s.slot
         s.call("geom", dict(x24=s.ebp))
@@ -518,8 +520,11 @@ class Model:
             d = s.eax - s.V(e.TXLIM) & M32
             if not sgn(d): break
             d = -d & M32
-            if (s.V(e.TXEND) - s.eax & M32) > d and d < TXM: break
-            s.c_sseg("sendrun")
+            cuts = None if e.TSO is None else s.sc[e.TSO] & s.fr[12] if e.V6 else s.sc[e.TSO]   # (the card cuts, this way)
+            if (s.V(e.TXEND) - s.eax & M32) > d:
+                if d < TXM: break
+                if cuts and (3 * d & M32) < (s.V(e.TXLIM) - s.Cg(e.C_ACK, 4) & M32): break
+            s.c_sseg("sendrun", cuts)
         if not s.fr[e.P_EV] & e.E_SENT and s.fr[e.P_EV] & e.E_ACK:
             s.ecx, s.eax, s.edx = 0, 0x10, s.Cg(e.C_SND, 4)
             s.c_send()                   # (as in L_bare)
@@ -659,6 +664,7 @@ def case(e, R):
         put(sc, e.TXEND, 4, snd + R.choice((txm - 1, txm, txm + 1, 2 * txm, 65535, 65536, 65537, 100000, 131071, 131072)))
     if grow: sl[e.C_CW] = R.choice((252, 253, 253, 254, 254, 255))
     put(sc, e.TXLIM, 4, R.getrandbits(32))
+    if e.TSO is not None: sc[e.TSO] = R.choice((0, 0, 0x08, 0x08, 0xd8, 0xd8, 0x80, 1, R.randrange(256)))
     # what its client sends
     if good:
         d = R.choice((0,) * 8 + (-1, -n, -n, -R.randrange(1, 300), R.randrange(1, 300), R.randrange(1, 300)))
@@ -717,6 +723,7 @@ def case(e, R):
         if entry == "tcp_sums": x2 = len(f) - 34
         else:
             f = bytearray(f)
+            if e.V6 and R.random() < .5: f[12:14] = b"\x86\0"    # (a client over IPv6, as `tcp6` left its frame: what `.Lpump` asks TSO of)
             put(f, e.P_SEQ, 4, nxt + d); put(f, e.P_ACK, 4, ack0 + a)
             f[e.P_MORE] = R.choice((0, 1)); f[e.P_EV] = R.choice((0, e.E_RTO, e.E_RTO, e.E_ACK, e.E_DUP, e.E_DUP, R.randrange(32)))
             put(f, e.P_ADV, 4, R.choice((0, 1, txm, 3 * txm, 1 << 14, 1 << 16, R.getrandbits(18), 2001, 101, 1 << 15)))
@@ -772,6 +779,7 @@ def run(U, seed, n, show=3):
         sc = mem["sc"]
         script = r.data(b"".join(m.script) + struct.pack("<13Q", 32, *[0] * 12))
         sets = [(e.FRA, mem["fr"]), (e.BSS, sc[:0xe0]), (e.BSS + e.HKO, sc[e.HKO:e.HKO + 16]), (e.BSS + e.MAC, sc[e.MAC:e.MAC + 8]),
+                *([(e.BSS + e.TSO, sc[e.TSO:e.TSO + 1])] if e.TSO is not None else []),
                 (SLA, mem["slot"]), (HSA, mem["hs"]), (OOA, mem["oo"]), (e.OBA, mem["ob"][:4608]), (TMA, mem["tmt"]),
                 (TXA, bytes(64)), (e.TMKA, struct.pack("<6Q", script, LOGA, TXA, 0, 0, 0))]
         r.call("tcpl", r.data(b"".join(struct.pack("<3Q", a, r.data(d), len(d)) for a, d in sets) + bytes(8)))

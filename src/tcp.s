@@ -791,12 +791,33 @@ tcp:    mov x16, x30
         b.pl .Lpa                        // (the client takes no more for now)
         sub w1, w21, w4                  // Minus w3 more it takes. A record goes whole or not at
         cmn w1, w3                       // all, and none that would reach further: a client
+.ifdef TSO
+.ifdef OURIP6                            // need not take a segment that does (Linux drops it
+        ldrb w0, [x25, #12]              // whole), and then it is lost where nothing was. So:
+        ldrb w1, [x28, #TSO]             // the rest of the response if it takes all of that; if
+        and w0, w0, w1                   // not, a segment's worth at least, or it waits until
+.else                                    // the client takes one (which its next ack says, or
+        ldrb w0, [x28, #TSO]             // `tqrun` asks).
+.endif                                   // Where the card cuts frames for us (w0 is not 0: it
+        b.ls 2f                          // cuts what goes the way this frame came: the bit of
+        cmn w3, w23                      // TSO that the frame's 13th byte names, os.s), a
+        b.hi .Lpa                        // frame should be worth it. If what may go now is
+        cbz w0, 2f                       // less than a third of what may be on its way at all,
+        ldr w1, [x24, #C_ACK]            // and not the response's end, it waits for the acks
+        sub w1, w22, w1                  // that are to come. (A small frame brings a small
+        sub w3, w3, w3, lsl #2           // ack, which lets a small frame go: with that, a full
+        cmp w3, w1                       // window sends three segments at a time, and as many
+        b.lo .Lpa                        // frames a second as without any of this.)
+2:      bl sendrun                       // (from w4 = C_SND on; w0)
+        b .Lpl1
+.else
         ccmn w3, w23, #0, hi             // need not take a segment that does (Linux drops it
         b.hi .Lpa                        // whole), and then it is lost where nothing was. So:
         bl sendrun                       // the rest of the response if it takes all of that; if
         b .Lpl1                          // not, a segment's worth at least, or it waits until
                                          // the client takes one (which its next ack says, or
                                          // `tqrun` asks). (From w4 = C_SND on.)
+.endif
 .Lpd:   b.ne .Lpa
         tbz w20, #0, .Lpa
         bl sendseg                       // (and our FIN, if it did not go with the last of it)

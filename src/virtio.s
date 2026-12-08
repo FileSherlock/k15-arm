@@ -10,6 +10,9 @@
 // the 12 bytes of the device's header (VERSION_1 and MAC are all we ask for: no offloads,
 // so those stay zero where we send). Buffer i, descriptor i and, to transmit, ring place i
 // are one: only the order in which receive buffers come back is the device's to say.
+// (TSO, os.s: we also ask that the device cuts and sums the frames whose 12 bytes say so, if
+// it offers that. Such a frame lies in a buffer of its maker's, `sendrun`, and its place's
+// descriptor says where: so `txgo` writes a descriptor's address for every frame.)
 // The device is told (which leaves the virtual machine) only where it says it wants to be;
 // it and we are two processors where QEMU runs, hence the `dmb`s.
 
@@ -36,7 +39,29 @@ nicin1: li x2, VIRTIO
         mov w4, #3
         str w4, [x2, #0x70]              // ACKNOWLEDGE | DRIVER
         mov w4, #1
+.ifdef TSO
+        // That the device sums what we send (CSUM, bit 0) and cuts a frame of up to 64 KiB
+        // into segments (HOST_TSO4, bit 11; over IPv6: HOST_TSO6, bit 12), if it offers
+        // that (DeviceFeatures; DeviceFeaturesSel is 0 too): TSO says which (os.s).
+        ldr w5, [x2, #0x10]
+.ifdef OURIP6
+        mov w6, #0x1801
+        and w6, w6, w5
+        sbfx w5, w5, #0, #1              // (nothing without CSUM)
+        and w6, w6, w5
+        lsr w5, w6, #8
+        orr w5, w5, w6, lsr #5           // (bit 11 is bit 3 there, bit 12 is bit 7)
+        strb w5, [x28, #TSO]
+.else
+        mov w6, #0x801
+        bics wzr, w6, w5                 // (both, or neither)
+        csel w6, w6, wzr, eq
+        strb w6, [x28, #TSO]
+.endif
+        orr w5, w6, #1 << 5
+.else
         mov w5, #1 << 5
+.endif
         stp w5, w4, [x2, #0x20]          // DriverFeatures word 0 (DriverFeaturesSel is 0 since
         str w4, [x2, #0x20]              // the machine's reset) = MAC (bit 5), Sel = 1, word 1 =
                                          // VERSION_1 (bit 32). (QEMU writes a pair in address
@@ -129,6 +154,8 @@ drain:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring
 // the device, sees to the frames that come meanwhile (`bdrain`), and then calls again: by
 // going back to the `bl` that brought it here, which is how this is to be called.
 // Keeps x0-x15 (and x18 up); clobbers x16, x17, v0-v7 and the flags.
+// (Where the device cuts frames, TSO: x17 = the descriptor of the frame's place in the ring,
+// which `txgo` wants as it is.)
 // The lock: taken with `ldaxr`/`stlxr`, given back with `stlr`: what the last one to hold it
 // wrote to the queue before that (the count of frames queued) is what we read after.
 .if TEST
@@ -150,6 +177,10 @@ txbuf:
         bic w17, w17, w16                // buffer = descriptor = ring place
         ldr x19, [x28, #VTXB]
         add x19, x19, x17, lsl #11
+.ifdef TSO
+        and x17, x19, #-0x100000         // (x17 = the place's descriptor, for `txgo`: in the
+        bfxil x17, x19, #7, #13          // queue's megabyte, Q_DESC + 16 i for Q_BUF + 2048 i)
+.endif
         ret
 3:      stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
         mov x19, x30                     // device hears of what is queued (some other
@@ -162,16 +193,27 @@ txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
 // txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said, and the queue
 // is free for the next (TXLOCK). It goes out with `txkick`. Keeps the flags and every
 // register but x16, x17.
+// (TSO: x17 = what `txbuf` left there; and the frame may be anywhere, behind 12 bytes for
+// the device that say what it is to do with it: `tcp_seg`. A place's descriptor is written
+// anew for every frame: the one before may have been such a frame.)
 .if TEST
 vtxgo:
 .else
 txgo:
 .endif
+.ifdef TSO
+        sub x16, x19, #Q_HDR             // The place's descriptor (x17): the frame, which may be
+        str x16, [x17]                   // one of the caller's own, with the 12 bytes in front;
+        add x16, x2, #Q_HDR
+        str x16, [x17, #8]               // its length with them; flags 0: for the device to read
+        and x16, x17, #-0x100000         // (the queue's megabyte: VTX)
+.else
         and x16, x19, #-0x100000         // the queue's megabyte (VTX), and in it
         bfxil x16, x19, #7, #13          // Q_DESC + 16 i, from Q_BUF + 2048 i: its descriptor
         add x17, x2, #Q_HDR
         str x17, [x16, #8]               // length with the header; flags 0: for the device to read
         and x16, x16, #-0x100000
+.endif
         ldrh w17, [x16, #Q_AVAIL + 2]    // (the ring has had the place's number since `nicinit`)
         add w17, w17, #1
         dmb ishst

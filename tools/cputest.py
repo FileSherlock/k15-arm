@@ -34,7 +34,10 @@ def ask(cmd=None):
         s.sendall(cmd.encode() + b"\n")
     got = b""
     while not got.endswith(b"(qemu) "):
-        got += s.recv(65536)
+        more = s.recv(65536)
+        if not more:
+            sys.exit("FAIL: QEMU's monitor is gone (has QEMU ended?)")
+        got += more
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", got.decode(errors="replace"))
 
 

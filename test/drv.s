@@ -203,6 +203,7 @@ tnic:   stp x29, x30, [sp, #-48]!
         stp x19, x20, [sp, #24]
         bl tset
         bl txbuf                         // (which may wait, and see to the card meanwhile: no flags)
+        str x17, [sp, #40]               // (TSO: for `txgo`)
         mov x24, x19
         bl tchk
         ldur w2, [x25, #P_LEN]
@@ -227,6 +228,7 @@ tnic:   stp x29, x30, [sp, #-48]!
 6:      stp w2, w5, [x21], #8
         bl tset
         ldur w2, [x25, #P_LEN]
+        ldr x17, [sp, #40]
         bl txgo
         bl tfl
         ldur w16, [x25, #P_LEN]
@@ -333,26 +335,65 @@ tpick:  str x30, [sp, #-16]!
 // `txgo`: the frame's length goes into those 8 bytes, and the next frame's place is 2 KiB
 // on. All three leave junk in x16, x17 and the flags (what the real ones may). Where the
 // qword at TXV is 0: the real ones (`tnic`).
+// In an image for a card that cuts frames (TSO): `txbuf` leaves the place in x17, as the
+// real one does its descriptor, and `txgo` counts on it: a frame that is not at x17 + 8 is
+// the caller's own, and what the place gets is its length | 1 << 63, and where it is;
+// `txkick` leaves its mark where the next frame would go.
 .equ TXV, 0x41f00000
 txbuf:  movz x16, #TXV >> 16, lsl #16
         ldr x19, [x16]
         cbz x19, vtxbuf
         add x19, x19, #8
+.ifdef TSO
+        sub x17, x19, #8
+        mov x16, #0x5555555555555555
+        cmn x16, x16
+        ret
+.else
         b tjunk
+.endif
 txgo:   movz x16, #TXV >> 16, lsl #16
-        ldr x17, [x16]
-        cbz x17, vtxgo
+        ldr x16, [x16]
+        cbz x16, vtxgo
+.ifdef TSO
+        str x2, [x17]
+        add x16, x17, #8
+        cmp x16, x19
+        b.eq 1f
+        orr x16, x2, #1 << 63
+        stp x16, x19, [x17]
+1:      add x17, x17, #2048
+        movz x16, #TXV >> 16, lsl #16
+.else
+        movz x16, #TXV >> 16, lsl #16
         stur x2, [x19, #-8]
         add x17, x19, #2040
+.endif
         str x17, [x16]
         b tjunk
 txkick: movz x16, #TXV >> 16, lsl #16
         ldr x17, [x16]
         cbz x17, vtxkick
+.ifdef TSO
+        mov x16, #0x3333333333333333     // (the card was told: says the place the next frame would
+        str x16, [x17]                   // get, until one does)
+.endif
 tjunk:  mov x16, #0x5555555555555555
         mov x17, x16
         cmn x16, x16
         ret
+.ifdef TSO
+// tsent (for `txnow`, where a test says so: `tpatch`): the "card" has sent one more frame
+// of the transmit queue (VTX: a megabyte of the test's). What `txnow` may change, and no more.
+tsent:  ldr x16, [x28, #VTX]
+        ldrh w17, [x16, #Q_USED + 2]
+        add w17, w17, #1
+        strh w17, [x16, #Q_USED + 2]
+        ret
+// tgo (test/bench.py): `txgo` with x17 = x20, as `txbuf` would have left it.
+tgo:    mov x17, x20
+        b txgo
+.endif
 // For test_conn and test_timer. tcon: the routine x7 with x0-x4 and x19-x24 as they are; then
 // x0-x4 and x24 as it left them go to the 48 bytes at x6 (its flags are the call's).
 // tv0: the same, and v0 goes to the 16 bytes at x6.

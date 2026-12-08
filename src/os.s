@@ -5,7 +5,7 @@
 // Fixed global registers:
 //   x28 = this processor's BSS base (2 MiB aligned; scalars at 0x00..0xff, scratch < 0x1000)
 //   x27 = read-only data base (`robase`, moved above code at boot)
-//   x26 = shared state across processors (TXLOCK..TXCNT, 64 bytes)
+//   x26 = shared state across processors (TXLOCK..NCPUA, 64 bytes)
 //   x25 = FR, this processor's current Ethernet frame buffer (or a frame where it lies in
 //         the processor's ring: `ringn`); the frame's length is the dword in front (P_LEN)
 //   x24 = current connection slot (PSLOT=24 on port 80, TSLOT=128 on port 443)
@@ -80,7 +80,7 @@
 .equ DHT,     0x14              // dword: next DHCP tick (1/2048 s; behind DHB: dhcp.s)
 .equ DHX,     0x18              // qword: DHCP transaction id (from `rand`), and behind its four
                                 //        bytes what a message has there: seconds asked, flags
-.equ TXCNT,   0x20              // qword: total frames queued
+                                // (0x20: free, a qword)
 .equ RNGL,    0x28              // dword: held while a processor is at the generator all share (`rand`)
 .equ NCPU,    0x2c              // dword: other processors that have taken a number (`apgo`)
 .equ NCPUM,   0x30              // dword: processors that take frames - 1 (`cpus`; a mask: `rput`)
@@ -125,6 +125,7 @@
 .equ TXLIM,    0xcc             // dword: seq number allowed by client window
 .equ TQH,      0xd0             // dword: RTO queue head
 .equ TQT,      0xd4             // dword: RTO queue tail
+.equ BIGN,     0xd8             // dword: which of its frames for the card to cut is next, << 16 (TSO: `sendrun`)
 
 // SHA-256 state within reach of `ldp w` (< 256) and `ldp q` (< 1024) off x28.
 .equ SH,       0x00e0           // 32B:  SHA-256 working state (words in swapped pairs: `shablk`)
@@ -172,6 +173,14 @@
 .equ Q_DESC,   0x01000          // N descriptors of 16 bytes (= Q_BUF >> 7: `txgo`)
 .equ Q_BUF,    0x80000          // N x 2 KiB: frame i at Q_BUF + 2048 i, and in front of
 .equ Q_HDR,    12               //   it the 12 bytes of the device's header
+// A virtio card that cuts a frame of up to 64 KiB into segments and sums them (TSO): then a
+// response goes many records to a frame (`sendrun`, `tcp_seg`). PLAT=virt and hz, unless
+// make NOTSO=1: where TSO is not defined, the image has nothing of this.
+.if VIRT
+.ifndef NOTSO
+.equ TSO,      NST + 0x28       // byte: bit 3: the card cuts TCP over IPv4, bit 7: over IPv6: the
+.endif                          //       bits of a frame's 13th byte that say which it is (`nicinit`;
+.endif                          //       an image without IPv6: not 0: it cuts)
 .equ DBG,      0x0e80           // 32B:  optional debug counters
 .equ ZERO,     0x0ee0           // 32B:  zeros, never written: the last 16 a round key of 0 (`aess`)
 .if (RK + 176) & 0x1ff != 0x100 || (HKS + 176) & 0x1ff != 0x100 || (ZERO + 32) & 0x1ff != 0x100 || GT & 0x1ff != 0x100
@@ -192,7 +201,20 @@
 .equ TABP,     0xa0000          // 128 KiB: P-256 comb table (behind TABE: `comb`)
 .equ NPOOL,    64
 .equ POOL,     0xc0000          // 8 KiB + 128B: ECDSA nonces, 128B each (`stock`; behind TABP, 16 KiB-aligned)
+// Where the card cuts frames (TSO): BIGS buffers of 64 KiB, which the processor fills in a
+// circle (BIGN). In a buffer:
+.ifndef BIGSH
+  .equ BIGSH,  3                // (make BIGSH=n, for tests: 2^n of them, 2 to 16)
+.endif
+.equ BIGS,     1 << BIGSH
+.equ BIGB,     0x100000         // BIGS x 64 KiB: the second megabyte
+.equ BIGQ,     0                // word: frames queued for the card when the buffer was given out
+.equ BIGP,     128              // the frame's records: behind its headers (54 bytes, over IPv6 74)
+.equ BIGPAY,   0xff00           // and the card's 12 in front of those; so many bytes at most
 .equ CPUBSS,   0x200000         // 2 MiB per processor
+.if BIGSH < 1 || BIGB + (BIGS << 16) > CPUBSS
+  .error "a processor's frames for the card to cut: 2 to 16, in the second megabyte of its BSS"
+.endif
 
 // --- Protocol & table equates (matching ../k15/src/os.asm) ---
 .ifndef KEYLIFE

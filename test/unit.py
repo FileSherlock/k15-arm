@@ -5,8 +5,11 @@ import hashlib, hmac as HM, os, random, select, socket, struct, subprocess, sys,
 
 IN, OUT, BSS, LOAD = 0x42000000, 0x43000000, 0x41000000, 0x40000000
 build = sys.argv[1]
-nm = subprocess.run(["toolchain/usr/bin/aarch64-linux-gnu-nm", build + "/os.elf"], capture_output=True,
-                    text=True, check=True, env={"LD_LIBRARY_PATH": "toolchain/usr/lib/x86_64-linux-gnu"}).stdout
+# (nm: the Makefile's rule: binutils unpacked in toolchain/usr, otherwise the system's; or X, as make has it)
+TC = "toolchain/usr"
+nm = subprocess.run([os.environ.get("X", (TC + "/bin/" if os.path.isdir(TC + "/bin") else "") + "aarch64-linux-gnu-") + "nm",
+                     build + "/os.elf"], capture_output=True, text=True, check=True,
+                    env=dict(os.environ, LD_LIBRARY_PATH=os.path.abspath(TC + "/lib/x86_64-linux-gnu"))).stdout
 SYM = {p[2]: (int(p[0], 16), p[1]) for p in (l.split() for l in nm.splitlines()) if len(p) == 3}
 
 def sym(n):
@@ -1113,14 +1116,86 @@ def sends(r, fn, *x, n=4, s={}):
     poke(r, TXV, struct.pack("<Q", r.fa))
     i, j = regs(r, fn, *x, s=s)
     return i, j, r.call("tnop", dump=(r.fa, 2048 * n), name="frames")
+class Own(bytes):
+    """A frame that was not built in the place `txbuf` gave, but lies in memory of its maker's
+    own (TSO: for the card to cut): no bytes; .n = how many it has, .at = where it begins."""
 def sent(r, i):
-    """The frames in the place that call i dumped: [(frame, what lies behind it in its 2 KiB)]."""
+    """The frames in the place that call i dumped: [(frame, what lies behind it in its 2 KiB)].
+    (One of its maker's own, as test/drv.s's `txgo` notes it: an `Own`.)"""
     out, d = [], r.res[i][2]
     for o in range(0, len(d), 2048):
         n = struct.unpack_from("<Q", d, o)[0]
-        if n == 0xeeeeeeeeeeeeeeee: break
-        out.append((d[o + 8:o + 8 + n], d[o + 8 + n:o + 2048]))
+        if n in (0xeeeeeeeeeeeeeeee, TOLD): break
+        if n >> 63:
+            f = Own()
+            f.n, f.at = n & (1 << 63) - 1, struct.unpack_from("<Q", d, o + 8)[0]
+            out.append((f, d[o + 16:o + 2048]))
+        else: out.append((d[o + 8:o + 8 + n], d[o + 8 + n:o + 2048]))
     return out
+
+TSO = "TSO" in SYM                       # the image is for a card that cuts frames into segments (os.s)
+TOLD = 0x3333333333333333                # test/drv.s, `txkick` in such an image: its mark
+def told(r, i):
+    """Was the card told (`txkick`) after the last of the frames that call i dumped?"""
+    d = r.res[i][2]
+    return TOLD in (struct.unpack_from("<Q", d, o)[0] for o in range(0, len(d), 2048))
+def card_cuts(vh, f):
+    """What a virtio card puts on the wire for the frame f behind the 12 bytes vh (virtio 1.0,
+    5.1.6.2; the cutting as Linux does it, tcp_gso_segment): f, if they are zero; if they say
+    that it is TCP to be cut and summed: its segments, each with f's headers, its own lengths
+    and sequence number, FIN and PSH on the last only, and the sum of all from `start` on put
+    `off` bytes behind that, where there was the pseudo header's sum with the whole frame's
+    length. None if they say anything else than a frame of ours may."""
+    if vh == bytes(12): return [f]
+    flags, gso, hlen, size, start, off, nb = struct.unpack("<BBHHHHH", vh)
+    v6 = f[12:14] == b"\x86\xdd"
+    ipl = 40 if v6 else 20
+    if (flags, gso, hlen, start, off, nb) != (1, 4 if v6 else 1, 34 + ipl, 14 + ipl, 16, 0): return None
+    if size == 0 or len(f) <= hlen + size: return None
+    def add(*w):
+        t = sum(w)
+        while t >> 16: t = (t & 0xffff) + (t >> 16)
+        return t
+    words = lambda b: sum(struct.unpack("<%dH" % ((len(b) + 1) // 2), bytes(b) + bytes(len(b) % 2)))
+    out, data = [], f[hlen:]
+    for o in range(0, len(data), size):
+        d, h = data[o:o + size], bytearray(f[:hlen])
+        if v6: h[18:20] = struct.pack(">H", 20 + len(d))
+        else:
+            h[16:18], h[24:26] = struct.pack(">H", 40 + len(d)), bytes(2)
+            h[24:26] = struct.pack("<H", inet(h[14:34]))
+        h[start + 4:start + 8] = struct.pack(">I", u32(be(h, start + 4, 4) + o))
+        if o + size < len(data): h[start + 13] &= 0xf6
+        was, now = words(struct.pack(">H", 20 + len(data))), words(struct.pack(">H", 20 + len(d)))
+        h[start + off:start + off + 2] = struct.pack("<H", add(struct.unpack_from("<H", h, start + off)[0], 0xffff ^ add(was), now))
+        h[start + off:start + off + 2] = struct.pack("<H", 0xffff ^ add(words(h[start:]), words(d)))
+        out.append(bytes(h) + d)
+    return out
+def cut_frames(r, checks, fail, came, good, hl, sizes):
+    """seg.s, `.Lbig` (TSO): `segack` as `sendrun` calls it, with bit 16 of w6 set: the bytes
+    stay where they are, in memory of the caller's, the headers go in front of them (hl bytes),
+    the card's 12 in front of those, and nothing else is written; what the card makes of that
+    (`card_cuts`) is the segments `tcp_seg` makes (good(frame, rest, *what it is))."""
+    rnd, t = os.urandom, 0
+    for mss, n in sizes:
+        for flags in (0x10, 0x18, 0x19):
+            t += 1
+            fr, data, flg, pad = came(), rnd(n), (t & 2) | (0xfd & rnd(1)[0]), 96 + t % 16
+            seq, nxt = struct.unpack("<II", rnd(8))
+            slot = r.data(rnd(4) + b"\x12\x34" + bytes([flg]) + rnd(1) + struct.pack("<I", nxt) + rnd(116))
+            buf = r.data(b"\xa5" * pad + data + b"\xa5" * 32)
+            i, j, k = sends(r, "segack", 0x70, buf + pad, n, seq, flags, 0x75, mss | 1 << 16, n=2, s={24: slot})
+            g = r.call("tnop", dump=(buf, pad + n + 32), name="a frame for the card to cut")
+            def check(j=j, k=k, g=g, fr=fr, data=data, pad=pad, at=buf + pad - hl, t=(mss, n, flags),
+                      ends=(seq, nxt - (flg >> 1 & 1), flags, mss)):
+                (seq, ack, flags, mss), n, f, m = ends, len(data), sent(r, k), r.res[g][2]
+                ok = len(f) == 1 and isinstance(f[0][0], Own) and (f[0][0].n, f[0][0].at) == (hl + n, at) and f[0][1] == b"\xee" * 2032
+                ok = ok and told(r, k) and m[:pad - hl - 12] == b"\xa5" * (pad - hl - 12) and m[pad:] == data + b"\xa5" * 32
+                segs = card_cuts(m[pad - hl - 12:pad - hl], m[pad - hl:pad + n]) if ok else None
+                want = [(fr, seq + o, ack, flags if o + mss >= n else 0x10, data[o:o + mss]) for o in range(0, n, mss)]
+                ok = ok and segs is not None and len(segs) == len(want) and all(good(x, b"", *w) for x, w in zip(segs, want))
+                ok and kept(r, j, but=(19,)) or fail("a frame for the card to cut: segments of %d, %d bytes, flags %x" % t)
+            checks.append(check)
 
 def frame_came(r):
     """A frame that came, in FR (its first 64 bytes: all there is of it for what we test)."""
@@ -1211,6 +1286,8 @@ def test_seg():
                 checks.append(lambda j=j, k=k, g=g, want=want, flg=flg, t=(mss, n, flags, defer): (
                     len(sent(r, k)) == len(want) and all(frame(*f, *w) for f, w in zip(sent(r, k), want))
                     and r.res[g][2][0] == flg and kept(r, j, but=(19,)) or fail("tcp_send: mss %d, %d bytes, flags %x, F_DEFER %d" % t)))
+    if TSO: cut_frames(r, checks, fail, came, frame, 54, [(216, 217), (216, 432), (216, 0xff00), (536, 1079), (536, 4 * 536),
+                                                          (1220, 3661), (1440, 1441), (1440, 45 * 1440), (1440, 0xff00)])
     # respond: port 80's page, and nothing else touched
     p80, buf, can = open(build + "/page80.bin", "rb").read(), r.data(b"\xa5" * 16384), [0x1111 * k for k in range(1, 7)]
     assert len(p80) == sym("P80_LEN") and len(p80) < 16000
@@ -1332,7 +1409,7 @@ def send_segs(r, checks, fail, sb, tab):   # (a run of its own: so many calls)
         seq, ack, off = u32(rs + off), u32(field(b, "NXT") - bool(flg & F_DEFER)), u32(off)
         sl, fr = r.data(b), frame_came(r)
         r.call("geom", s={24: sl})
-        i, j, k = sends(r, fn, 0xc0, 0xc1, 0xc2, 0xc3, seq | w32() << 32, n=2, s={24: sl})
+        i, j, k = sends(r, fn, 0 if TSO and fn == "sendrun" else 0xc0, 0xc1, 0xc2, 0xc3, seq | w32() << 32, n=2, s={24: sl})   # (TSO: x0 = 0: the card cuts nothing)
         want, ev, name = [], fr[P_EV], "%s: response %x, size %d, byte %d of %d, C_SND %d, closed %d" % (
             fn, a, m, off, u32(txend - rs), snd, closed)
         if off < u32(txend - rs):
@@ -1377,6 +1454,105 @@ def send_segs(r, checks, fail, sb, tab):   # (a run of its own: so many calls)
     for m in range(4):                                       # (`sendrun`: the same, from C_SND on; record numbers go round)
         txm, _, _, txn, end, _ = geom(tab, slot(FLG=m << 2, AS=9, RS=0))
         for rec in range(txn): seg(9, m, w32(), rec * txm, rec * txm, rec & 1, fn="sendrun", SR=2**32 - 2)
+
+def send_runs(r, checks, fail):
+    """`sendrun` where the card cuts frames (TSO; send.asm's `sendrun`, poll.asm's `txbig`): all
+    the records the client takes now, as many as a frame holds, whole ones, sealed into the
+    next of the processor's buffers as one frame, which the card (`card_cuts`) makes the
+    segments of that `sendseg` would have sent one by one; one record, or a card that does not
+    cut on the way the frame in hand came: `sendseg`. A buffer is not written before the card
+    has sent what it held (the queue's counts are the test's; its "card" sends a frame each
+    time it is told: test/drv.s, `tsent`)."""
+    import socket
+    rnd, w32 = os.urandom, (lambda: struct.unpack("<I", os.urandom(4))[0])
+    P_EV, E_SENT, C_KIV, C_FL2 = sym("P_EV"), sym("E_SENT"), sym("C_KIV"), sym("C_FL2")
+    F_CLOSED, F_DEFER, F_FIN = sym("F_CLOSED"), sym("F_DEFER"), sym("F_FIN")
+    BIGB, BIGS, BIGP, BIGPAY, BIGN = bss("BIGB"), sym("BIGS"), sym("BIGP"), sym("BIGPAY"), bss("BIGN")
+    QA, QU, has6 = sym("Q_AVAIL") + 2, sym("Q_USED") + 2, "tcp6" in SYM
+    mac, hks, resp = rnd(6), rnd(176), rnd(200000)
+    ours = socket.inet_pton(socket.AF_INET6, open(build + "/ip6").read().strip()) if has6 else None
+    ra, q = r.data(resp + bytes(16)), r.space(0x1000)        # (of the queue's megabyte, the page with the counts)
+    poke(r, bss("MAC"), mac)
+    poke(r, bss("VTX"), struct.pack("<Q", q))
+    r.call("tpatch", sym("txnow"), sym("tsent"))
+    def run(m, txl, rec0, take, closed, tso, v6=False, bign=0, A=0, U=0, T=0):
+        """A response of txl bytes in segments of MSS[m], sent up to its record rec0; the client
+        takes `take` bytes more. tso: what TSO says. Buffer bign is next; A frames have been queued, U
+        of them sent, T were queued when the buffer after the next was given out."""
+        txm, hl = MSS[m], 74 if v6 else 54
+        txp, txn = txm - 22, (txl + txm - 23) // (txm - 22)
+        rs, sr = w32(), (w32(), 2**32 - 2)[rec0 & 1]
+        txend, snd = u32(rs + 22 * txn + txl), u32(rs + rec0 * txm)
+        flg = rnd(1)[0] & 0xf0 | m << 2 | rnd(1)[0] & F_DEFER | (F_CLOSED if closed else 0)
+        b = slot(FLG=flg, RS=rs, SND=snd, SR=sr, FL2=rnd(1)[0] & ~F_FIN)
+        sl, ack, buf, nxt = r.data(b), u32(field(b, "NXT") - bool(flg & F_DEFER)), BIGB + (bign << 16), BIGB + ((bign + 1) % BIGS << 16)
+        if v6:
+            a = rnd(16)
+            fr = as_tcp6(frame6(a, ours, 6, tcp6_body(a, ours, w32() & 0xffff, 443, data=rnd(40))), hks)[0]
+            poke(r, bss("FR_OFF"), fr[:64])
+        else: fr = frame_came(r)
+        poke(r, bss("TXM"), struct.pack("<6I", txm, txp, txl, txn, txend, u32(snd + take)))   # (TXM to TXLIM, as os.s has them)
+        poke(r, bss("TXBLOB"), struct.pack("<Q", ra))
+        poke(r, bss("TSO"), bytes([tso]))
+        poke(r, BIGN, struct.pack("<I", bign << 16))
+        r.call("tfill", buf, buf + 0x10000, 0xa5a5a5a5a5a5a5a5)
+        poke(r, nxt, struct.pack("<H", T))
+        poke(r, q + QA, struct.pack("<H", A))
+        poke(r, q + QU, struct.pack("<H", U))
+        cuts = tso & fr[12] if has6 else tso                 # (x0, as `tcp` makes it: the card cuts what goes this frame's way)
+        i, j, k = sends(r, "sendrun", cuts, 0xc1, 0xc2, 0xc3, snd | w32() << 32, n=2, s={24: sl})
+        name = "sendrun, TSO %x%s: %d bytes in segments of %d, from record %d, %d more taken, closed %d, BIGN %x, queue %d %d %d" % (
+            tso, " over IPv6" if v6 else "", txl, txm, rec0, take, closed, bign, A, U, T)
+        n = min(min(take, BIGPAY) // txm * txm, u32(txend - snd))
+        many = n > txm and bool(tso & (0x86 if v6 else 0x08) if has6 else tso)
+        if not many: n = min(txm, u32(txend - snd))
+        recs = [tlsrec(b[C_KIV:C_KIV + 44], sr + rec0 + x, resp[(rec0 + x) * txp:min((rec0 + x + 1) * txp, txl)]) for x in range((n + txm - 1) // txm)]
+        data, end, flags, waits = b"".join(recs), u32(snd + n), 0x10, max(0, ((A - U) & 0xffff) - ((A - T) & 0xffff)) if many else 0
+        assert len(data) == n and all(len(x) == txm for x in recs[:-1])
+        if end == txend: flags = 0x19 if closed else 0x18
+        if flags & 1:
+            b[C_FL2] |= F_FIN
+            end = u32(end + 1)
+        b = slot(b, SND=end)
+        r.call("tnop", dump=(sl, 128), want=bytes(b), name=name + ": the slot")
+        r.call("tnop", dump=(bss("FR_OFF", P_EV), 1), want=bytes([fr[P_EV] | E_SENT]), name=name + ": P_EV")
+        r.call("tnop", dump=(BIGN, 4), want=struct.pack("<I", (bign + many) % BIGS << 16), name=name + ": BIGN")
+        r.call("tnop", dump=(q + QU, 2), want=struct.pack("<H", (U + waits) & 0xffff), name=name + ": how often the card was waited for")
+        g = r.call("tnop", dump=(buf, 0x10000), name="the buffer")
+        good = (lambda *a: segment6(mac, ours, *a)) if v6 else (lambda *a: segment(mac, *a))
+        def check():
+            f, m, at = sent(r, k), r.res[g][2], BIGP - hl
+            if not many:
+                ok = m == b"\xa5" * 0x10000 and len(f) == 1 and not told(r, k) and good(*f[0], fr, snd, ack, flags, data)
+            else:
+                ok = len(f) == 1 and isinstance(f[0][0], Own) and (f[0][0].n, f[0][0].at) == (hl + n, buf + at) and f[0][1] == b"\xee" * 2032 and told(r, k)
+                ok = ok and m[:at - 12] == struct.pack("<H", A) + b"\xa5" * (at - 14) and m[BIGP:] == data + b"\xa5" * (0x10000 - BIGP - n)
+                segs = card_cuts(m[at - 12:at], m[at:BIGP + n]) if ok else None
+                want = [(fr, snd + o, ack, flags if o + txm >= n else 0x10, data[o:o + txm]) for o in range(0, n, txm)]
+                ok = ok and segs is not None and len(segs) == len(want) and all(good(x, b"", *w) for x, w in zip(segs, want))
+            ok and kept(r, j, but=(19,)) or fail(name)
+        checks.append(check)
+        return many
+    on, t = (0xd8 if has6 else 1), 0
+    for m, txm in enumerate(MSS):                            # what goes: whole records, as many as are taken, or fit, or are left
+        txp, full = txm - 22, sym("BIGPAY") // txm
+        for txl, rec0, take, closed in ((5 * txp, 0, 5 * txm, 0), (5 * txp, 0, 5 * txm, 1), (5 * txp, 0, 9 * txm, 1), (5 * txp + 1, 1, 2**31, 0),
+                                        (5 * txp - 1, 2, 3 * txm - 1, 1), (9 * txp, 3, 3 * txm - 1, 0), (9 * txp, 3, 2 * txm - 1, 0),
+                                        (9 * txp, 7, 2 * txm, 1), (9 * txp + 7, 8, 2 * txm, 1), (9 * txp + 7, 8, txm + 22, 0), (4 * txp, 3, txm, 1),
+                                        (4 * txp, 1, 3 * txm - 1, 0), (2 * txp, 0, 2**32 - 1, 0), (txp + 1, 0, 2 * txm, 1), (txp, 0, 2 * txm, 1),
+                                        (200000, 0, 0xffff, 0), (200000, 5, 2**30, 0), (200000, 1, full * txm, 1), (200000, 2, full * txm - 1, 0),
+                                        ((full + 3) * txp, 3, 2**32 - 1, 1), ((full + 3) * txp - 9, 4, 0x20000, 1)):
+            t += 1
+            many = run(m, txl, rec0, take, closed, on, bign=(0, 1, BIGS - 1, w32() % BIGS)[t % 4])
+            assert many == (min(take // txm, full, (txl + txp - 1) // txp - rec0) > 1 or txl - rec0 * txp > txp and take >= txl + 22 * 9)
+            if many and t % 4 == 0: run(m, txl, rec0, take, closed, 0)                      # (a card that does not cut)
+    for tso, v6 in [(x, y) for x in (0, 0x08, 0x80, 0xd8) for y in (False, True)] if has6 else [(0, False), (0x01, False)]:
+        run(1, 3000, 1, 2**20, 1, tso, v6)                   # the way the frame in hand came, and what the card does there
+        run(2, 70000, 3, 2**20, 0, tso, v6)
+    for A, U, T in ((0, 0, 0), (5, 5, 5), (5, 5, 0), (9, 5, 5), (9, 8, 5), (9, 8, 8), (9, 7, 9), (9, 2, 9), (300, 44, 290), (2, 0xfffe, 0xffff),
+                    (2, 0xfffe, 2), (0xffff, 0xff00, 0xfffe), (0x8005, 0x8000, 5), (5, 0xff06, 0x8005), (7, 7, 8), (7, 5, 8), (7, 5, 0x8007)):
+        t += 1                                               # when the buffer is free: the card has sent what was queued by then
+        run(t % 4, 3000, 0, 2**20, t & 1, on, has6 and t % 3 == 0, bign=t % BIGS, A=A, U=U, T=T)
 
 def test_send():
     """send.s: `sm`, `ackno` and `geom` against what send.asm computes; `sendseg`'s segments:
@@ -1427,6 +1603,11 @@ def test_send():
     send_segs(r, checks, fail, sb, tab)
     bad += r.run()
     for c in checks: c()
+    if TSO:
+        r, checks = Run(), []
+        send_runs(r, checks, fail)
+        bad += r.run()
+        for c in checks: c()
     return bad
 
 # request.asm, as Python: what `seek`, `pick` and `record` must do
@@ -2646,6 +2827,8 @@ def test_ip6():
                 checks.append(lambda j=j, k=k, want=want, t=(mss, n, flags, defer): (
                     len(sent(r, k)) == len(want) and all(segment6(mac, ours, *f, *w) for f, w in zip(sent(r, k), want))
                     and kept(r, j, but=(19,)) or fail("tcp_send over IPv6: mss %d, %d bytes, flags %x, F_DEFER %d" % t)))
+    if TSO: cut_frames(r, checks, fail, came6, (lambda *a: segment6(mac, ours, *a)), 74,
+                       [(216, 217), (216, 0xff00), (536, 1079), (1220, 2440), (1220, 3661), (1220, 53 * 1220), (1220, 0xff00)])
     # nd: who has our address? The advertisement, byte for byte (RFC 4861), and nothing of the
     # question in it but its sender's addresses; whoever asks otherwise, or something else: nothing
     def ns(target=ours, src=None, dst=None, typ=135, code=0, opt=True, cut=None, wrong=False, **kw):

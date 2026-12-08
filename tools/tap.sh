@@ -11,6 +11,7 @@
 #   MEM=n          MiB (default 1024: RAMSZ; hz: 4096)
 #   LOSS=n         n% of the packets lost each way  REORDER=n   n% overtake the others
 #   DELAY=n        ms to the guest                  MTU=n       the tap's, once the guest answers
+#                  (LOSS, REORDER and DELAY go together)
 #   MON=path       QEMU's monitor on that socket    QEMU='...'  more arguments for QEMU
 #   DHCPD='CMD'    another DHCP server than k15's tools/dhcpd.py; DHCPD=none: none, and then
 #                  COMMAND is not kept waiting for the guest (it is the server), unless
@@ -26,6 +27,11 @@ K15=${K15:-../k15}
 NAME=$(cat "$B/name")
 TAP=k2t
 
+QEMU_PID= DPID= LOG=
+trap 'kill $QEMU_PID $DPID 2>/dev/null || true; [[ -z $QEMU_PID ]] || wait $QEMU_PID 2>/dev/null || true
+      ip link del "$TAP" 2>/dev/null || true; [[ -z $LOG ]] || rm -f "$LOG"' EXIT
+LOSS=${LOSS:-0}
+[[ $LOSS =~ ^[0-9]+$ ]] && LOSS=$((10#$LOSS)) && ((LOSS <= 100)) || { echo "LOSS: a whole number of percent, 0 to 100"; exit 1; }
 ip link del "$TAP" 2>/dev/null || true
 ip tuntap add dev "$TAP" mode tap
 if [[ -s $B/ip6 ]]; then
@@ -39,15 +45,17 @@ fi
 ip addr add 10.0.2.2/24 dev "$TAP"
 for i in $(seq 32 63); do ip addr add "10.0.2.$i/24" dev "$TAP"; done
 ip link set "$TAP" up
-if [[ -n ${LOSS:-} ]]; then
-  tc qdisc add dev "$TAP" root netem loss "$LOSS%"
+NETEM=()                                   # (one qdisc for all that is asked of the way to the guest)
+((LOSS)) && NETEM+=(loss "$LOSS%")
+[[ -n ${REORDER:-} || -n ${DELAY:-} ]] && NETEM+=(delay "${DELAY:-5}ms")
+[[ -n ${REORDER:-} ]] && NETEM+=(reorder "$REORDER%")
+[[ -n ${DELAY:-} ]] && NETEM+=(limit 100000)
+((${#NETEM[@]})) && tc qdisc add dev "$TAP" root netem "${NETEM[@]}"
+if ((LOSS)); then                          # (and from the guest: one in 100 / LOSS)
   tc qdisc add dev "$TAP" handle ffff: ingress
   tc filter add dev "$TAP" parent ffff: protocol ip u32 match u32 0 0 action gact pass random netrand drop $((100 / LOSS))
   tc filter add dev "$TAP" parent ffff: protocol ipv6 u32 match u32 0 0 action gact pass random netrand drop $((100 / LOSS))
 fi
-[[ -n ${REORDER:-} ]] && tc qdisc add dev "$TAP" root netem delay 5ms reorder "$REORDER%"
-[[ -n ${DELAY:-} ]] && tc qdisc add dev "$TAP" root netem delay "${DELAY}ms" limit 100000
-DPID=
 case ${DHCPD-} in
   none) ;;
   "") python3 "$K15/tools/dhcpd.py" "$TAP" >/dev/null 2>&1 & DPID=$!;;
@@ -67,7 +75,6 @@ fi
 qemu-system-aarch64 "${M[@]}" -smp "${SMP:-1}" -display none -no-reboot -serial stdio \
   -kernel "$B/kernel8.img" ${MON:+-monitor unix:$MON,server,nowait} ${QEMU:-} >"$LOG" 2>&1 </dev/null &
 export QEMU_PID=$!
-trap 'kill $QEMU_PID $DPID 2>/dev/null || true; wait $QEMU_PID 2>/dev/null || true; ip link del '"$TAP"' 2>/dev/null || true; rm -f "$LOG"' EXIT
 [[ ${DHCPD-} == none && -z ${STATIC:-} ]] && { "$@"; exit; }
 
 CURL=(curl -s --max-time 3 -o /dev/null --interface 10.0.2.32 --connect-to "$NAME:443:10.0.2.15:443")

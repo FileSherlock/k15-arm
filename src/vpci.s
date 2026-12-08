@@ -53,9 +53,10 @@ nicinit:
         ret x15
 
 // vinit: finds the card whose IDs are w13 (device << 16 | vendor), resets it and starts it
-// with the features VERSION_1 (bit 32), and MAC (bit 5) if it has two queues: queues w4 (0 or
-// 1) down to 0 in megabytes x8 + q MiB (zeroed, 1 MiB-aligned), each of N = w1 buffers or as
-// many as the card allows (a power of two up to 256), all of queue 0's handed to it;
+// with the features VERSION_1 (bit 32), and MAC (bit 5) if it has two queues (and what TSO
+// is, if it offers that: os.s): queues w4 (0 or 1) down to 0 in megabytes x8 + q MiB (zeroed,
+// 1 MiB-aligned), each of N = w1 buffers or as many as the card allows (a power of two up
+// to 256), all of queue 0's handed to it;
 // virtio.s's notes on each in NST (VRX, VTX: queue 0's are the last written). No such card,
 // or none that takes these features: `reset`. Gives x10 = its registers. Clobbers x2-x6, x9,
 // x11-x14.
@@ -88,7 +89,33 @@ vinit:  movz x2, #(ECAM >> 16) & 0xffff, lsl #16
         strb w12, [x10, #0x14]           // ACKNOWLEDGE | DRIVER
         mov x12, #0x100000001
         str x12, [x10, #0x08]            // driver_feature_select 1, driver_feature VERSION_1
+.ifdef TSO
+        // That the card sums what we send (CSUM, bit 0) and cuts a frame of up to 64 KiB
+        // into segments (HOST_TSO4, bit 11; over IPv6: HOST_TSO6, bit 12), if it offers
+        // that (device_feature, word 0: device_feature_select is what the Linux before us
+        // left there, 1, and a reset does not change it): TSO says which (os.s). (The
+        // generator offers none of them, and comes first.)
+        str wzr, [x10]
+        ldr w2, [x10, #0x04]
+.ifdef OURIP6
+        mov w3, #0x1801
+        and w3, w3, w2
+        sbfx w2, w2, #0, #1              // (nothing without CSUM)
+        and w3, w3, w2
+        lsr w2, w3, #8
+        orr w2, w2, w3, lsr #5           // (bit 11 is bit 3 there, bit 12 is bit 7)
+        strb w2, [x28, #TSO]
+.else
+        mov w3, #0x801
+        bics wzr, w3, w2                 // (both, or neither)
+        csel w3, w3, wzr, eq
+        strb w3, [x28, #TSO]
+.endif
+        orr x12, x3, x4, lsl #5
+        lsl x12, x12, #32
+.else
         lsl x12, x4, #32 + 5
+.endif
         str x12, [x10, #0x08]            // select 0: MAC for the network card (w4 = 1)
         mov w12, #11
         strb w12, [x10, #0x14]           // FEATURES_OK,
@@ -176,7 +203,8 @@ drain:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring
 // card still has all N, it is told and waited for. Whoever waits, for the queue or for the
 // card, sees to the frames that come meanwhile (`bdrain`), and then calls again: by going
 // back to the `bl` that brought it here, which is how this is to be called. Keeps x0-x15
-// (and x18 up); clobbers x16, x17, v0-v7 and the flags. (virtio.s's, the lock too: see there.)
+// (and x18 up); clobbers x16, x17, v0-v7 and the flags. (virtio.s's, the lock too: see there;
+// and x17 for `txgo`, where the card cuts frames: TSO.)
 txbuf:  ldaxr w16, [x26]                 // TXLOCK (x26's first)
         cbnz w16, txwait
         stlxr w16, w26, [x26]            // (not 0)
@@ -191,6 +219,10 @@ txbuf:  ldaxr w16, [x26]                 // TXLOCK (x26's first)
         bic w17, w17, w16                // buffer = descriptor = ring place
         ldr x19, [x28, #VTXB]
         add x19, x19, x17, lsl #11
+.ifdef TSO
+        and x17, x19, #-0x100000         // (x17 = the place's descriptor, for `txgo`: in the
+        bfxil x17, x19, #7, #13          // queue's megabyte, Q_DESC + 16 i for Q_BUF + 2048 i)
+.endif
         ret
 3:      stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
         mov x19, x30                     // card hears of what is queued (some other processor's
@@ -201,12 +233,22 @@ txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
 
 // txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said, and the queue
 // is free for the next (TXLOCK). It goes out with `txkick`. Keeps the flags and every
-// register but x16, x17. (virtio.s's.)
-txgo:   and x16, x19, #-0x100000         // the queue's megabyte (VTX), and in it
+// register but x16, x17. (virtio.s's: with TSO, x17 = what `txbuf` left there, and the frame
+// may be anywhere, behind its 12 bytes for the card.)
+txgo:
+.ifdef TSO
+        sub x16, x19, #Q_HDR             // The place's descriptor (x17): the frame, which may be
+        str x16, [x17]                   // one of the caller's own, with the 12 bytes in front;
+        add x16, x2, #Q_HDR
+        str x16, [x17, #8]               // its length with them; flags 0: for the card to read
+        and x16, x17, #-0x100000         // (the queue's megabyte: VTX)
+.else
+        and x16, x19, #-0x100000         // the queue's megabyte (VTX), and in it
         bfxil x16, x19, #7, #13          // Q_DESC + 16 i, from Q_BUF + 2048 i: its descriptor
         add x17, x2, #Q_HDR
         str x17, [x16, #8]               // length with the header; flags 0: for the card to read
         and x16, x16, #-0x100000
+.endif
         ldrh w17, [x16, #Q_AVAIL + 2]    // (the ring has had the place's number since `nicinit`)
         add w17, w17, #1
         dmb ishst

@@ -9,10 +9,10 @@ import unit as U
 
 r = U.Run()
 cnt = {}
-def counted(name, fn, *x, **kw):
+def counted(name, fn, *x, less=0, **kw):
     a = r.call("tcnt")
     r.call(fn, *x, **kw)
-    cnt.setdefault(name, []).append((a, r.call("tcnt")))
+    cnt.setdefault(name, []).append((a, r.call("tcnt"), less))
 
 base = r.space(64)
 for _ in range(4): counted("(nothing)", "tnop")
@@ -66,6 +66,15 @@ for k in range(3):
     r.call("geom", s={24: sl})
     sent_to()
     counted("sendseg 1440", "sendseg", 0, 0, 0, 0, 1440 * k, s={24: sl})
+if U.TSO:                                                     # where the card cuts: 45 such records as one frame
+    q, blob = r.space(0x1000), r.data(os.urandom(45 * 1418 + 16))
+    U.poke(r, U.bss("VTX"), struct.pack("<Q", q))             # (a queue with nothing in it: no wait for a buffer)
+    for k in range(3):
+        sl = r.data(U.slot(FLG=3 << 2, RS=0, SND=0, FL2=0, SR=0))
+        U.poke(r, U.bss("TXM"), struct.pack("<6I", 1440, 1418, 45 * 1418, 45, 45 * 1440, 45 * 1440))   # (TXM to TXLIM)
+        U.poke(r, U.bss("TXBLOB"), struct.pack("<Q", blob))
+        sent_to()
+        counted("sendrun 64800", "sendrun", 1, 0, 0, 0, 0, s={24: sl})
 U.table_setup(r)
 U.poke(r, U.bss("HKS"), os.urandom(176))
 for k in range(3):                                            # a new client: every slot of its two buckets
@@ -111,7 +120,8 @@ U.poke(r, U.TXV, bytes(8))                                    # (the card's own 
 for _ in range(4):
     vq(tq, 0, 0)
     counted("txbuf", "txbuf")
-    counted("txgo", "txgo", 0, 0, 60, s={19: tq + 0x80000})
+    if U.TSO: counted("txgo", "tgo", 0, 0, 60, s={19: tq + 0x80000, 20: tq + 0x1000}, less=2)   # (`tgo`'s own two)
+    else: counted("txgo", "txgo", 0, 0, 60, s={19: tq + 0x80000})
     counted("txkick", "txkick")
 cl = U.tls_client(curve="X25519")
 (t, rec), = U.records(U.tls_step(cl)[0])
@@ -121,10 +131,10 @@ for _ in range(3):
     slot = r.data(bytes(U.sym("TSLOT")) + b"\xa5" * 32)
     counted("handshake", "handshake", 0, r.data(ch + bytes(320)), len(ch), s={24: slot})
 if r.run(cpu="max", more=("-icount", "shift=0")): sys.exit("bench: a call went wrong")
-nop = min(r.res[b][0] - r.res[a][0] for a, b in cnt["(nothing)"])
+nop = min(r.res[b][0] - r.res[a][0] for a, b, _ in cnt["(nothing)"])
 print("%-14s %10s %10s" % ("routine", "insns", "per byte"))
 for name, l in cnt.items():
     if name == "(nothing)": continue
-    took = sorted(r.res[b][0] - r.res[a][0] - nop for a, b in l)
+    took = sorted(r.res[b][0] - r.res[a][0] - nop - less for a, b, less in l)
     n = int(name.split()[-1]) if name[-1].isdigit() else 0
     print("%-14s %10d %10s" % (name, took[len(took) // 2], "%.2f" % (took[len(took) // 2] / n) if n else ""))

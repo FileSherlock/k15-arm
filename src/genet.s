@@ -198,7 +198,9 @@ drain:  movz x16, #GENET_HI, lsl #16
         add x1, x1, #2                   // without it is cut short, and `tcp` drops it)
         rput
 2:      add w7, w7, #1
-        str w7, [x16, #DMA_CONS_INDEX_R] // the buffer is the card's again
+        str w7, [x16, #DMA_CONS_INDEX_R] // the buffer is the card's again (`rput` has read it:
+                                         // a store leaves a core only once the loads before
+                                         // it have their bytes; virtio.s relies on the same)
         b 1b
 9:      ret
 

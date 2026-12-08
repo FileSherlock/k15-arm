@@ -7,15 +7,20 @@ static site, in about 12 KB.
 
 Status: serves in QEMU (`-M virt`), and on Hetzner Cloud ARM64 servers (`PLAT=hz`: a CAX,
 which is QEMU's virt under KVM on Neoverse-N1 cores; started by kexec from its Linux).
-Not yet run on a real Pi 4. What k15 has, but TSO: up to four cores (frames go to 1, 2 or
-4 of them); IPv4 (its address by DHCP, or built in); IPv6 (TCP and neighbour discovery) for
-an image that is built with an address for it, `IP6=`.
+Not yet run on a real Pi 4. What k15 has: up to four cores (frames go to 1, 2 or 4 of
+them); IPv4 (its address by DHCP, or built in); IPv6 (TCP and neighbour discovery) for an
+image that is built with an address for it, `IP6=`; and, where the card can cut a frame
+of up to 64 KiB into segments (TSO: virtio, so in QEMU and on Hetzner; the Pi's cannot),
+large responses go out that way.
 
 | Pi 4 image (code + data, bytes) |                |
 |---------------------------------|----------------|
 | with its address built in       | 11,312 + 1,024 |
 | asking for one by DHCP          | 11,808 + 1,064 |
 | and with IPv6                   | 12,348 + 1,092 |
+
+The QEMU and Hetzner images have TSO, which is 368 to 412 bytes of code; `make NOTSO=1`
+builds them without.
 
 ## Build
 
@@ -40,6 +45,7 @@ tools/run.sh             # QEMU: https://127.0.0.1:8443/, http://127.0.0.1:8080/
 python3 tools/smoke.py   # end-to-end check, from another terminal
 make test                # unit tests in QEMU
 tools/run.sh -smp 4      # four processors (tools/run-hz.sh takes it too)
+unshare -Urn tools/tap.sh python3 tools/tsocheck.py   # on a tap: does the card get frames to cut?
 unshare -Urn tools/dhcptest.sh   # the DHCP client (of an image without IP=), over tap
 tools/run-hz.sh          # the hz image in QEMU as the server has it: 127.0.0.1:9443, :9080
 HZ=203.0.113.7 tools/hz.sh   # the hz image on that server (kexec, as root over ssh), then checks
@@ -74,3 +80,18 @@ Measured on a CAX21 (four cores, 2026-12-08), asked by two x86 servers in the sa
 and 20,000 connections open at once, each of them served while the others ask. Handshakes
 are the cores' work and go up with them. The other two are frames through the card's one
 queue each way, and stop there.
+
+Large responses on kept connections, in megabytes a second (`tools/hzload.sh big`: curl on
+one of the x86 servers, 15 seconds each; four cores):
+
+|                                   | `NOTSO=1` | with TSO |
+|-----------------------------------|-----------|----------|
+| 1 MiB file, 1 client              | 47        | 82       |
+| 1 MiB file, 8 clients             | 167-260   | 358      |
+| 1 MiB file, 64 clients            | 315       | 364      |
+| 40 KB file, 64 clients            | 295       | 360      |
+| 1 MiB file, 64 clients, over IPv6 | 262       | 361      |
+
+With TSO a megabyte is 23 frames for the card instead of 744, and what is left is sealing
+it: AES-GCM without the CPU's AES instructions, 20 instructions a byte, about 82 MB/s a
+core. The rates of the first table are the same with and without it.
