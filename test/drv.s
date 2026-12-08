@@ -33,6 +33,12 @@
         add x27, x27, #:lo12:robase
         add x25, x28, #FR_OFF
         movz x26, #0x4120, lsl #16
+        mov w0, #1                       // (one processor takes frames, as `cpus` counts when
+        str w0, [x26, #NCPUA]            // there is one; a test of more says so: NCPUM | NCPUA)
+.ifndef OURIP
+        li w0, 0x0f02000a                // (an image that asks for its address: it has been
+        str w0, [x26, #MYIP]             // given 10.0.2.15, as the tests expect)
+.endif
         bl shaconst
         bl sboxinit
         bl ecinit
@@ -165,14 +171,18 @@ tcnt:   mrs x0, cntvct_el0
 // wire). x0 = 2 MiB for `nicinit`, x1 = the most buffers a queue gets (`nicin1`; 0: what
 // `nicinit` takes), x2 = how many frames to take, x3 = where to note each one's length and
 // the sum of its bytes (two dwords), x4 = 1: the device hears of frames to send only when
-// `txbuf` finds no room (0: whenever nothing has come, as in `poll`). Each frame goes back
+// `txbuf` finds no room, and at every 32nd frame (0: also whenever nothing has come, as in
+// `poll`). The frames come as in `poll`: `drain`, to the ring that the test has put at
+// MYRING (HSMASK: its places),
+// then `ringn` and, when one is done with, `ringd` (os.s's macros: what they keep in
+// x19 and x20 waits on the stack, with the count of frames to take). Each frame goes back
 // with its two addresses swapped and 1 added to every byte behind them; before the first,
 // one of 14 bytes from MAC says that the card is ready. Returns when the device has sent
 // them all: x0 = how often `txbuf`, `txgo`, `txkick` did not keep a register (of x0-x15,
-// x18, x19, x29) or the flags.
-tnic:   stp x29, x30, [sp, #-16]!
+// x18, x19, x29), or the last two the flags.
+tnic:   stp x29, x30, [sp, #-48]!
         mov x19, x0
-        mov x20, x2
+        str x2, [sp, #16]
         mov x21, x3
         mov x22, x4
         mov x23, #0
@@ -188,20 +198,14 @@ tnic:   stp x29, x30, [sp, #-16]!
         mov x2, #14
         bl txgo
         bl txkick
-1:      bl nicrx
-        b.ne 2f
-        cbnz x22, 1b
+1:      bl drain
+        ringn 8f
+        stp x19, x20, [sp, #24]
         bl tset
-        bl txkick
-        bl tfl
-        bl tchk
-        b 1b
-2:      bl tset
-        bl txbuf
-        bl tfl
+        bl txbuf                         // (which may wait, and see to the card meanwhile: no flags)
         mov x24, x19
         bl tchk
-        ldr w2, [x28, #RXLEN]
+        ldur w2, [x25, #P_LEN]
         mov x3, #0
         mov w5, #0
 3:      cmp x3, x2
@@ -222,24 +226,40 @@ tnic:   stp x29, x30, [sp, #-16]!
         b 3b
 6:      stp w2, w5, [x21], #8
         bl tset
-        ldr w2, [x28, #RXLEN]
+        ldur w2, [x25, #P_LEN]
         bl txgo
         bl tfl
-        ldr w16, [x28, #RXLEN]
+        ldur w16, [x25, #P_LEN]
         cmp x2, x16
         cinc x23, x23, ne
         add x2, x0, #2
         bl tchk
-        subs x20, x20, #1
+        ldp x19, x20, [sp, #24]
+        ringd
+        b.ne 9f
+        bl txkick                        // (at every 32nd frame, as `poll` has it)
+9:      ldr x16, [sp, #16]
+        subs x16, x16, #1
+        str x16, [sp, #16]
         b.ne 1b
         bl txkick
+        b 7f
+8:      add x25, x28, #FR_OFF            // none (as `poll` has it):
+        cbnz x22, 1b
+        mov x24, x19
+        bl tset
+        bl txkick
+        bl tfl
+        bl tchk
+        b 1b
 7:      ldr x16, [x28, #VTX]             // until the device has sent as many as were queued
         ldrh w17, [x16, #Q_AVAIL + 2]
         ldrh w16, [x16, #Q_USED + 2]
         cmp w16, w17
         b.ne 7b
         mov x0, x23
-        ldp x29, x30, [sp], #16
+        add x25, x28, #FR_OFF
+        ldp x29, x30, [sp], #48
         ret
 // tset: a number of its own in each of x0-x15, x18, x29, and in the flags. tfl, tchk: x23
 // counts the flags, and those registers, that no longer have it, and x19 if it is not what
@@ -414,10 +434,10 @@ msums:  add x0, x28, #DBG
         ldrb w1, [x0, #5]
         add w1, w1, #1
         strb w1, [x0, #5]
-        ldrb w1, [x28, #RXLEN + 2]
+        ldurb w1, [x25, #P_LEN + 2]      // (RXLEN)
         strb w1, [x0, #6]
         str w2, [x0, #8]
-        ldr w1, [x28, #RXLEN]
+        ldur w1, [x25, #P_LEN]
         str w1, [x0, #12]
         // falls through
 mtrash: ldr x0, [x28, #DBG + 24]
@@ -602,12 +622,12 @@ tcpl:   mov x17, x30
 .if VIRT
 // --- For test_tcpnet (unit.py): the whole of it on the wire, as `poll` runs it. ---
 // tnet: x0 = 2 MiB for `nicinit` (`tables` and `secrets` have been called); then `poll`'s
-// loop: every frame that comes goes through `tcp`, and when there is none, what is due
+// loop: every frame that comes goes to our ring and through `tcp`, and when there is none, what is due
 // (`txkick`, `tidle`, `tqrun`, `stock`), until a frame for port 81 has come (the test's
 // last), or for x2 seconds. First a frame of 14 bytes says that the card is ready.
 tnet:   stp x29, x30, [sp, #-16]!
-        mrs x20, cntfrq_el0
-        mul x20, x20, x2
+        mrs x22, cntfrq_el0
+        mul x22, x22, x2
         mov x19, x0
         bl nicinit
         bl txbuf
@@ -617,24 +637,224 @@ tnet:   stp x29, x30, [sp, #-16]!
         mov x2, #14
         bl txgo
         mrs x3, cntpct_el0
-        add x20, x20, x3
-1:      bl nicrx
-        b.eq 2f
-        ldrh w21, [x25, #36]             // (as it came: `tcp` and the timers use FR)
+        add x22, x22, x3
+1:      bl drain
+        ringn 2f                         // (x19, w20: the ring's, up to `ringd`)
+        ldrh w21, [x25, #36]             // (as it came: `tcp` turns it)
         bl tcp
+        ringd
         mov w1, #0x5100
         cmp w21, w1
         b.ne 1b
-        mov x20, #0
+        mov x22, #0
 2:      bl txkick
+        add x25, x28, #FR_OFF
         bl tidle
         bl tqrun
         ldr w0, [x28, #POOLN]
         cbnz w0, 3f
         bl stock
 3:      mrs x3, cntpct_el0
-        cmp x3, x20
+        cmp x3, x22
         b.lo 1b
         ldp x29, x30, [sp], #16
         ret
 .endif
+
+// --- For test_ring and test_pair (unit.py): more than one processor. ---
+// tring: `ringn` (poll.s's macros, which have x19 and x20); x0 = where it says the frame
+// is (x25), or 0 if it says there is none; and if there is one, `ringd`. tx25: x0 = x25.
+// trtcp: see there. tbd: `bdrain` with a number in each of x0-x15, x18, x29 (`tset`): x0 =
+// how many of them it did not keep.
+tring:  ringn 1f
+        mov x0, x25
+        ringd
+        b 2f
+1:      mov x0, #0
+2:      add x25, x28, #FR_OFF            // (as `poll` has it before anything else wants FR)
+        ret
+tx25:   mov x0, x25
+        ret
+// trtcp: a turn of `poll`: `ringn`, the frame through `tcp` where it lies, `ringd`. x0 =
+// where that was, or 0 if the ring had none.
+trtcp:  stp x30, xzr, [sp, #-32]!
+        stp x19, x20, [sp, #16]
+        ringn 1f
+        str x25, [sp, #8]
+        bl tcp
+        ringd
+1:      add x25, x28, #FR_OFF
+        ldp x19, x20, [sp, #16]
+        ldr x0, [sp, #8]
+        ldr x30, [sp], #32
+        ret
+tbd:    stp x29, x30, [sp, #-32]!
+        stp x23, x24, [sp, #16]
+        mov x23, #0
+        bl tset
+        mov x24, x19
+        bl bdrain
+        bl tchk
+        mov x0, x23
+        ldp x23, x24, [sp, #16]
+        ldp x29, x30, [sp], #32
+        ret
+
+// Two processors at once (QEMU -smp 2). What they share, at x20 (the test's): qwords
+//   +0 the round that may begin (the first one's word)   +8 the round the second is done with
+//   +16 the second one's x25, +24 its sp, +32 its routine (called with x20)
+//   +40 rounds   +48 a slot, +56 its first eight bytes when a round begins
+//   +64 the second one's frame as it came (128 bytes), +72 where its frames go (TXV)
+//   +80 a count (`tlock`); two dwords (`trace`): how often the slot went to the taker, and
+//   how often its owner kept it   +88 not 0: something that must not be
+// tp1on: the second processor starts (PSCI, as `cpus` does it) at tp1: the fixed registers
+// as the first has them (the same x28: what it does there is its own, or the same), then
+// its routine, and when that is back, +8 says -1.
+tp1on:  movz w0, #0x0003
+        movk w0, #0xc400, lsl #16        // CPU_ON
+        mov x1, #1
+        adr x2, tp1
+        mov x3, x20
+        smc #0
+        ret
+tp1:    mov x20, x0
+        mov x0, #0x33ff
+        msr cptr_el2, x0
+        adr x0, tvec
+        msr vbar_el2, x0
+        movz x1, #0x4010, lsl #16        // (the first one's table)
+        msr ttbr0_el2, x1
+        mov x0, #0xff
+        msr mair_el2, x0
+        movz x0, #0x3520
+        movk x0, #0x8080, lsl #16
+        msr tcr_el2, x0
+        isb
+        mov x0, #0x1835
+        movk x0, #0x30c5, lsl #16
+        msr sctlr_el2, x0
+        isb
+        movz x28, #0x4100, lsl #16
+        adrp x27, robase
+        add x27, x27, #:lo12:robase
+        movz x26, #0x4120, lsl #16
+        ldp x25, x0, [x20, #16]
+        mov sp, x0
+        bl sboxinit
+        ldr x0, [x20, #32]
+        blr x0
+        mov x0, #-1
+        add x1, x20, #8
+        stlr x0, [x1]
+1:      wfi
+        b 1b
+// tlock (x0 = what they share): both processors, so many rounds each (+40): `txbuf`, the
+// card's own (TXV is 0), on a queue that is only memory; then, as the one that has the
+// queue: the frame's place must be the one the count of frames so far (+80) gives, and
+// that count goes up by one, slowly; the "device" has sent everything; `txgo`. x0 = +88.
+.if VIRT
+tlock:  stp x29, x30, [sp, #-16]!
+        mov x20, x0
+        bl tp1on
+        bl tlw
+        add x1, x20, #8
+1:      ldar x0, [x1]                    // until the second is done too
+        cbz x0, 1b
+        ldr x0, [x20, #88]
+        ldp x29, x30, [sp], #16
+        ret
+tlw:    mov x23, x30
+        ldr x22, [x20, #40]
+1:      bl txbuf
+        ldr x9, [x20, #80]
+        ldr x10, [x28, #VTXB]
+        and x11, x9, #0xff
+        add x10, x10, x11, lsl #11
+        cmp x10, x19
+        b.eq 2f
+        str x19, [x20, #88]              // (not the place: two had the queue at once)
+2:      mov w10, #40
+3:      subs w10, w10, #1
+        b.ne 3b
+        add x9, x9, #1
+        str x9, [x20, #80]
+        ldr x10, [x28, #VTX]
+        strh w9, [x10, #Q_USED + 2]      // (sent, with the one that is about to be queued)
+        mov x2, #60
+        bl txgo
+        subs x22, x22, #1
+        b.ne 1b
+        ret x23
+.endif
+
+// trace (x0 = what they share): a slot that changes hands, or does not, +40 times. Each
+// round the slot (+48) is its owner's again and long quiet (+56), and the second
+// processor's frame, which makes a new connection that can only go there, is in its FR
+// as it came (+64). Then, each after a while of its own: the second calls `tcp`, and the
+// first, whose FR has a frame of the owner's, `hold`. When both are done: `hold` said eq
+// if and only if the slot still has the owner's address and port; if not, +88 counts it.
+// +80: how often the taker got it, +84: how often the owner kept it. x0 = +88.
+trace:  stp x29, x30, [sp, #-16]!
+        mov x20, x0
+        adr x0, trw
+        str x0, [x20, #32]
+        bl tp1on
+        mov x19, #1
+1:      ldp x24, x0, [x20, #48]
+        str x0, [x24]
+        ldp x1, x3, [x20, #64]
+        ldr x0, [x20, #16]
+        mov x2, #128
+        bl copy
+        movz x1, #TXV >> 16, lsl #16
+        str x3, [x1]
+        stlr x19, [x20]                  // (all that is there before the second begins)
+        add w0, w19, w19, lsl #3         // a while: 13 r mod 4096 times round
+        add w0, w0, w19, lsl #2
+        and w0, w0, #0xfff
+2:      subs w0, w0, #1
+        b.pl 2b
+        bl hold
+        cset w21, eq
+        add x1, x20, #8
+3:      ldar x0, [x1]
+        cmp x0, x19
+        b.ne 3b
+        ldr x0, [x24]
+        ldr x1, [x20, #56]
+        eor x0, x0, x1
+        tst x0, #0xffffffffffff
+        cset w22, eq                     // 1: the owner's still
+        cmp w21, w22
+        b.eq 4f
+        ldr x0, [x20, #88]
+        add x0, x0, #1
+        str x0, [x20, #88]
+4:      add x0, x20, #80
+        ldr w1, [x0, x21, lsl #2]
+        add w1, w1, #1
+        str w1, [x0, x21, lsl #2]
+        add x19, x19, #1
+        ldr x0, [x20, #40]
+        cmp x19, x0
+        b.ls 1b
+        ldr x0, [x20, #88]
+        ldp x29, x30, [sp], #16
+        ret
+trw:    mov x23, x30
+        mov x19, #1
+1:      ldar x0, [x20]
+        cmp x0, x19
+        b.ne 1b
+        add w0, w19, w19, lsl #2         // a while: 5 r mod 1024 times round
+        and w0, w0, #0x3ff
+2:      subs w0, w0, #1
+        b.pl 2b
+        bl tcp
+        add x1, x20, #8
+        stlr x19, [x1]
+        add x19, x19, #1
+        ldr x1, [x20, #40]
+        cmp x19, x1
+        b.ls 1b
+        ret x23

@@ -1,7 +1,7 @@
 // seg.s: `respond`, `oohold`, `ooent`, `hsbuf`, `hsnew`, `tcp_send`, `tcp_seg`, `csum` —
 // port 80's answer, segments that came early, handshake buffers, and segments of our own
-// making (port of ../k15/src/seg.asm: one processor, IPv4, a card that neither cuts frames
-// into segments nor sums them).
+// making (port of ../k15/src/seg.asm: IPv4 and, in an image built for it, IPv6, a card
+// that neither cuts frames into segments nor sums them).
 //
 // In this file: x25 = the frame in hand, x24 = the connection's slot; a routine's header
 // says what else it takes, gives and clobbers (os.s has what holds where it says nothing).
@@ -41,6 +41,8 @@ oohold: mov x15, x30
 
 // ooent: x3 = the client's place for a segment kept for later (the client: the word of its
 // hash at HKO + 12, which `find` left there); eq if what is there is its own.
+// (That word's low bits are the processor the client's frames go to, `rput`: a place is
+// one processor's, and nobody else reads or writes it.)
 // Gives w16 = that word too (`oohold`); clobbers x17; all else is kept.
 ooent:  ldr w16, [x28, #HKO + 12]
         ldr w17, [x28, #HSMASK]
@@ -69,13 +71,19 @@ hsbuf:  ldrh w19, [x24, #C_HS]
 // 16 in a row are in use, the 16th is taken all the same: its owner's ClientHello, if that
 // was arriving in pieces, is then never finished, and its flight can't be sent a second
 // time. Clobbers x5-x9, x16, x17 and the flags; x0-x4 are kept (`tcp` counts on them).
-// (One processor: all the buffers are its own.)
+// Each processor has the buffers of its number: HSNEXT starts as CPUN (`apgo`) and moves
+// on by the processors that take frames. So nobody else writes what is ours; but the slot
+// a buffer names may have gone to another processor's connection. Of that we read two
+// fields, each in one load, and whatever is seen of them: such a slot never names a buffer
+// of ours again (its C_HS is 0, then one of its processor's), and until that shows, the
+// buffer counts as in use.
 hsnew:  mov w5, #16
         ldr w6, [x28, #HSMASK]
         ldr x7, [x28, #HSP]
         ldr w8, [x28, #HSNEXT]
 1:      and w9, w8, w6                   // the next one,
-        add w8, w8, #1
+        ldr w17, [x26, #NCPUA]           // (and then the next of ours: so many take frames)
+        add w8, w8, w17
         add x19, x7, x9, lsl #HS_SHIFT
         add w9, w9, #1                   // as C_HS calls it
         ldr x16, [x19, #HS_OWNER]
@@ -127,7 +135,7 @@ segack: mov x15, x30
 // With `tcp_send`: x13 = what is left to send, w2 = so many bytes (w14 while a segment is
 // made: so many behind it), x3 = from this number | the ack, x10 = the last segment's header
 // word of flags | a segment's bytes, x15 = where it returns to (the card's `txbuf` and
-// `txgo` keep all but x16, x17); x19 = the frame. The checksums are summed as the header is
+// `txgo` keep x0-x15); x19 = the frame. The checksums are summed as the header is
 // made, and the bytes as they are copied: nothing is read back from the frame (which on the
 // Pi is memory that is not cached).
 tcp_seg:
@@ -148,6 +156,10 @@ tcp_seg:
         lsr x16, x10, #32
         mov w4, #0xffff1050
         csel w12, w16, w4, ls            // w12 = that word of its header: an ack, before the last
+.ifdef OURIP6
+        ldrb w4, [x25, #12]              // (the frame in hand came over IPv6, and so the answer
+        tbnz w4, #7, .Lseg6              // goes: its headers, and back at 6 below)
+.endif
         movz w6, #0x0008                 // IPv4, a header of 20 bytes, nothing special,
         movk w6, #0x0045, lsl #16
         add w8, w7, #40
@@ -164,14 +176,22 @@ tcp_seg:
         str x9, [x19, #26]               // in hand was sent to, to the client's
         add w9, w7, #26                  // TCP's checksum (all from here on): the pseudo header
         adds x4, x6, x9, lsl #8          // (protocol 6, TCP's length: << 8 turns a sum's bytes)
-        ldr w6, [x25, #P_PORTS]          // and the ports, which follow the addresses there,
+6:      ldr w6, [x25, #P_PORTS]          // and the ports, which follow the addresses there,
         adcs x4, x4, x6                  // likewise
         ror w6, w6, #16
+.ifdef OURIP6
+        stur w6, [x0, #14]               // (x0: the frame + 20; over IPv6, whose header has 20
+.else                                    // bytes more, + 40: from there on all lies as ever)
         str w6, [x19, #34]
+.endif
         rev x11, x3                      // sequence number, ack
         adcs x4, x4, x11
         adcs x4, x4, x12                 // and the rest
+.ifdef OURIP6
+        add x0, x0, #34
+.else
         add x0, x19, #54
+.endif
         cbz w7, 4f                       // What it brings, copied and summed eight bytes at a
         sub x5, x7, #8                   // time: the last eight (if there are fewer: as many in
         ldr x16, [x13, x5]               // front of them too, read, and written over the
@@ -190,13 +210,48 @@ tcp_seg:
 4:      bl csumf
         orr x12, x12, x4, lsl #32
         stp x11, x12, [x0, #-16]
+.ifdef OURIP6
+        sub x2, x0, x19                  // (54 or 74 bytes of headers)
+        add x2, x2, x7
+.else
         add x2, x7, #54
+.endif
         bl txgo
         add x13, x13, w10, uxtw          // The next segment, if this was not all:
         add x3, x3, x10, lsl #32
         subs w2, w14, #0
         b.gt 1b
         ret x15
+.ifdef OURIP6
+        // The same over IPv6 (the frame in hand came that way: `tcp6`). The header is 40
+        // bytes: IPv6, so many bytes behind it, TCP, 64 routers at most, from our address,
+        // to the client's (which the frame in hand has in three pieces). TCP's sum covers
+        // the addresses, the length, "TCP", and the segment. (x0 = the frame + 12, w7 =
+        // the segment's bytes, w12 = its header's word with the flags.)
+        // IP6S: 16 bits that are to that sum what our address and 20 + 6, << 8, are.
+        .set IP6S, 26 << 8
+        .irp v, IP6A, IP6B
+          .set IP6S, IP6S + (\v & 0xffff) + (\v >> 16 & 0xffff) + (\v >> 32 & 0xffff) + (\v >> 48 & 0xffff)
+        .endr
+        .set IP6S, (IP6S & 0xffff) + (IP6S >> 16)
+        .set IP6S, (IP6S & 0xffff) + (IP6S >> 16)
+.Lseg6: add w8, w7, #20
+        mov w6, #0x4006
+        bl hdr6                          // (x8, x9 = our address)
+        ldur x6, [x25, #14]              // (bytes 14 to 25 of the frame in hand,
+        ldur w4, [x25, #22]
+        ldur w16, [x25, #30]             // and 30 to 33)
+        orr x4, x4, x16, lsl #32
+        str x6, [x0], #2                 // (x0 = the frame + 40)
+        stur x4, [x0, #6]
+        mov w16, #IP6S                   // the sum: the length and "TCP" (6), as over IPv4,
+        add x16, x16, x7, lsl #8         // and the addresses (IP6S: what is known of that when
+        adds x4, x4, x16                 // the image is made)
+        adcs x4, x4, x6
+        tbz w12, #9, 6b                  // (a SYN-ACK says what a segment may hold: over IPv6
+        sub x13, x13, #8                 // that is 20 bytes less, 1440: SYNOP6, in front of
+        b 6b                             // SYNOPT)
+.endif
 
 // csum: w4 = the Internet checksum of the x2 bytes at x1, as it lies in memory (0: what
 // was summed had its checksum in it, and that was right), 16 bits and no more.

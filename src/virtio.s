@@ -1,6 +1,6 @@
-// virtio.s: `nicinit`, `nicrx`, `txbuf`, `txgo`, `txkick` — the card of QEMU's virt machine
+// virtio.s: `nicinit`, `drain`, `txbuf`, `txgo`, `txkick` — the card of QEMU's virt machine
 // (PLAT=virt): virtio-net over virtio-mmio, version 2 (virtio 1.0, "modern": QEMU with
-// -global virtio-mmio.force-legacy=false), polled, one processor. What ../k15/src/poll.asm
+// -global virtio-mmio.force-legacy=false), polled. What ../k15/src/poll.asm
 // has as `drain`, `txbuf`, `txgo`, `txkick` and setup.asm as its start; genet.s is the same
 // for the Pi 4.
 //
@@ -84,74 +84,84 @@ nicin1: li x2, VIRTIO
         str wzr, [x2, #0x50]             // QueueNotify 0: there are buffers
         ret
 
-// nicrx: the next frame the device has for us, if there is one: to FR (x25; copied in 32s,
-// so up to 32 bytes more), its length to RXLEN, its buffer back to the device, and ne.
-// None: eq, and the device hears of what we have queued for it (`txkick`: `poll` needs that
-// then; not in a test build, where `tnic` sees `txbuf` wait for the device). A frame of
-// more than 1514 bytes (or with less than the device's header) is dropped: eq as well.
-// Clobbers x0-x8, x16, x17, v0, v1.
-nicrx:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring first
-        ldrh w3, [x16, #Q_AVAIL + 2]     // buffers given to the device: N, and each that came back
-        ldrh w6, [x16, #Q_USED + 2]      // buffers it has used (16 bits of each count)
-        ldr w7, [x28, #VRXK]
-        sub w6, w6, w7                   // + N
-        cmp w3, w6, uxth                 // as many: none has come back since
+// drain: every frame the device has for us goes to a processor's ring (`rput`, poll.s), and
+// its buffer back to the device, which is told once they all have. A frame of more than
+// 1514 bytes (or with less than the device's header) is dropped. The first processor's
+// alone (`poll`, `bdrain`). Clobbers x0-x7, x9, x16, x17, v0-v7 and the flags (no more:
+// `bdrain` keeps these).
+drain:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring first
 .if TEST
-        b.eq 9f                          // (`tnic`, test/drv.s, tells the device itself, or not)
-.else
-        b.eq txkick
+        cbz x16, 9f                      // (a test without a card)
 .endif
-        dmb ishld                        // (then what it wrote before saying so is there to read)
+        ldr w7, [x28, #VRXK]             // -N
+        ldrh w3, [x16, #Q_AVAIL + 2]     // buffers given to the device: N, and each that came back
+        ldrh w6, [x16, #Q_USED + 2]      // buffers it has used (16 bits of each count; ours
+        add w5, w3, w7                   // runs on past them here, and is cut to them where
+        cmp w6, w5, uxth                 // it is compared). As many, less N: none has come
+        b.eq 9f                          // back since (`vtell`'s ret)
+1:      dmb ishld                        // (then what it wrote before saying so is there to read)
         bic w4, w3, w7                   // the oldest one's place in the used ring
         add x5, x16, x4, lsl #3
-        ldp w8, w2, [x5, #Q_USED + 4]    // which buffer, and how many bytes in it
-        bic w8, w8, w7                   // (the device's word: kept inside our buffers)
+        ldp w17, w2, [x5, #Q_USED + 4]   // which buffer, and how many bytes in it
+        bic w17, w17, w7                 // (the device's word: kept inside our buffers)
         add x1, x16, #Q_BUF
-        add x1, x1, x8, lsl #11          // the frame
+        add x1, x1, x17, lsl #11         // the frame
         sub w2, w2, #Q_HDR
         cmp w2, #1514
-        ccmp w2, w2, #0, hi              // eq: too long
-        b.eq 2f
-        str w2, [x28, #RXLEN]
-        mov x0, x25
-1:      ldp q0, q1, [x1], #32
-        stp q0, q1, [x0], #32
-        subs w2, w2, #32
-        b.pl 1b                          // (ends below zero: ne, and nothing changes that)
+        b.hi 2f                          // too long
+        rput
 2:      add x5, x16, x4, lsl #1          // The buffer goes back: the avail ring's next place
-        strh w8, [x5, #Q_AVAIL + 4]      // has the same number (the counts are N apart).
+        strh w17, [x5, #Q_AVAIL + 4]     // has the same number (the counts are N apart).
         add w3, w3, #1
         dmb ishst
         strh w3, [x16, #Q_AVAIL + 2]
-        mov w17, #0
-        b vtell
+        ldrh w6, [x16, #Q_USED + 2]      // Another?
+        add w5, w3, w7
+        cmp w6, w5, uxth
+        b.ne 1b
+        mov w17, #0                      // (queue 0)
+        b vtell                          // (its ret is ours)
 
 // txbuf: x19 = where to build the next frame to send (2036 bytes; the 12 in front are the
-// device's and stay zero). Each frame has its own buffer, the next of N in a circle; while
-// the device still has all N, it is told (`txkick`) and waited for. Keeps every register
-// but x16, x17; keeps the flags.
-txfull: mov x19, x30
-        bl txkick
-        mov x30, x19
+// device's and stay zero), and the transmit queue is this processor's (TXLOCK) until `txgo`,
+// which must follow. Each frame has its own buffer, the next of N in a circle; while the
+// device still has all N, it is told and waited for. Whoever waits, for the queue or for
+// the device, sees to the frames that come meanwhile (`bdrain`), and then calls again: by
+// going back to the `bl` that brought it here, which is how this is to be called.
+// Keeps x0-x15 (and x18 up); clobbers x16, x17, v0-v7 and the flags.
+// The lock: taken with `ldaxr`/`stlxr`, given back with `stlr`: what the last one to hold it
+// wrote to the queue before that (the count of frames queued) is what we read after.
 .if TEST
 vtxbuf:
 .else
 txbuf:
 .endif
+0:      ldaxr w16, [x26]                 // TXLOCK (x26's first)
+        cbnz w16, txwait
+        stlxr w16, w26, [x26]            // (not 0)
+        cbnz w16, 0b
         ldr x16, [x28, #VTX]             // queue 1
         ldrh w17, [x16, #Q_AVAIL + 2]    // frames queued,
         ldrh w19, [x16, #Q_USED + 2]     // frames sent (16 bits of each count)
         ldr w16, [x28, #VTXK]
         sub w19, w17, w19
         add w19, w19, w16                // those the device has - N:
-        tbz w19, #15, txfull             // below zero unless it has them all
+        tbz w19, #15, 3f                 // below zero unless it has them all
         bic w17, w17, w16                // buffer = descriptor = ring place
         ldr x19, [x28, #VTXB]
         add x19, x19, x17, lsl #11
         ret
+3:      stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
+        mov x19, x30                     // device hears of what is queued (some other
+        mov w17, #1                      // processor's too, which may not have said yet;
+        bl txnow                         // queue 1)
+        mov x30, x19
+txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
+        b bdrain                         // by way of the frames that have come)
 
-// txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said. It goes out
-// with `txkick`. Keeps the flags and every register but x16, x17.
+// txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said, and the queue
+// is free for the next (TXLOCK). It goes out with `txkick`. Keeps the flags and every
+// register but x16, x17.
 .if TEST
 vtxgo:
 .else
@@ -168,12 +178,14 @@ txgo:
         strh w17, [x16, #Q_AVAIL + 2]
         mov w17, #1
         strb w17, [x28, #TXK]
+        stlr wzr, [x26]                  // TXLOCK (see `txbuf`)
         ret
 
-// txkick: tells the device that there are frames to send, if there are some it has not
-// been told about (TXK = 1) and it wants to be told. That costs more than all else we do
-// for a frame, so `nicrx` does it when nothing more has come (for `poll`), not for every one.
-// Keeps the flags and every register but x16, x17.
+// txkick: tells the device that there are frames to send, if this processor has queued
+// some that it has not told it about (TXK = 1) and the device wants to be told. That costs
+// more than all else we do for a frame, so `poll` does it when nothing more has come, and
+// every 32 frames, not for every one. (txnow: whether we have or not; w17 = 1.)
+// Keeps the flags (`poll` counts on that) and every register but x16, x17.
 .if TEST
 vtxkick:
 .else
@@ -181,7 +193,7 @@ txkick:
 .endif
         ldrb w17, [x28, #TXK]            // 1: which is queue 1's number too
         cbz w17, 9f
-        strb wzr, [x28, #TXK]
+txnow:  strb wzr, [x28, #TXK]
         ldr x16, [x28, #VTX]
         // falls through
 

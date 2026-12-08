@@ -1,4 +1,4 @@
-// vpci.s: `nicinit`, `nicrx`, `txbuf`, `txgo`, `txkick`, and `vdraw` for `rand` — the cards
+// vpci.s: `nicinit`, `drain`, `txbuf`, `txgo`, `txkick`, and `vdraw` for `rand` — the cards
 // of a Hetzner server (PLAT=hz; os.s takes this file instead of virtio.s): virtio-net and
 // virtio-rng on PCIe (virtio 1.0, "modern"), polled. The queues are virtio.s's.
 //
@@ -23,7 +23,8 @@
 // The generator: one queue of one buffer of 2 KiB, in the page tables' block (x19 + 2 MiB:
 // zeroed, and the tables are at its end). Each queue's megabyte holds, beyond virtio.s's:
 .equ Q_NOTE,   0x0ff0               // qword: where the card is told about it; qword: its number
-.equ VRNN,     NST + 0x60           // dword: bytes of the generator's buffer not yet taken
+.equ Q_LEFT,   0x0fe8               // dword (the generator's): bytes of its buffer not yet taken
+.equ VRNQ,     NST + 0x60           // qword: the generator's queue's megabyte
 .if Q_NOTE < Q_AVAIL + 6 + 2 * 256 || Q_NOTE + 16 > Q_DESC
   .error "Q_NOTE is between the avail ring and the descriptors"
 .endif
@@ -39,6 +40,7 @@ nicinit:
         mov w1, #1
         mov w4, #0
         add x8, x19, #0x200, lsl #12
+        str x8, [x28, #VRNQ]
         bl vinit
         movz w13, #0x1af4                // the network card: 1af4:1041, queues 1 and 0, in
         movk w13, #0x1041, lsl #16       // the card's block
@@ -134,63 +136,72 @@ vinit:  movz x2, #(ECAM >> 16) & 0xffff, lsl #16
         strh wzr, [x12]                  // queue 0: there are buffers
         ret
 
-// nicrx: the next frame the card has for us, if there is one: to FR (x25; copied in 32s,
-// so up to 32 bytes more), its length to RXLEN, its buffer back to the card, and ne.
-// None: eq, and `txkick` has told the card of what was queued. A frame of more than 1514
-// bytes (or with less than the card's header) is dropped: eq as well. Clobbers x0-x8, x16, x17, v0, v1. (virtio.s's.)
-nicrx:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring first
+// drain: every frame the card has for us goes to a processor's ring (`rput`, poll.s), and
+// its buffer back to the card, which is told once they all have. A frame of more than 1514
+// bytes (or with less than the card's header) is dropped. The first processor's alone
+// (`poll`, `bdrain`). Clobbers x0-x7, x9, x16, x17, v0-v7 and the flags (no more: `bdrain`
+// keeps these). (virtio.s's.)
+drain:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring first
+        ldr w7, [x28, #VRXK]             // -N
         ldrh w3, [x16, #Q_AVAIL + 2]     // buffers given to the card: N, and each that came back
-        ldrh w6, [x16, #Q_USED + 2]      // buffers it has used (16 bits of each count)
-        ldr w7, [x28, #VRXK]
-        sub w6, w6, w7                   // + N
-        cmp w3, w6, uxth
-        b.eq txkick                      // as many: none has come back since (and the card
-                                         // hears of what we queued: `poll` counts on it)
-        dmb ishld                        // (then what it wrote before saying so is there to read)
+        ldrh w6, [x16, #Q_USED + 2]      // buffers it has used (16 bits of each count; ours
+        add w5, w3, w7                   // runs on past them here, and is cut to them where
+        cmp w6, w5, uxth                 // it is compared). As many, less N: none has come
+        b.eq 9f                          // back since (`vtell`'s ret)
+1:      dmb ishld                        // (then what it wrote before saying so is there to read)
         bic w4, w3, w7                   // the oldest one's place in the used ring
         add x5, x16, x4, lsl #3
-        ldp w8, w2, [x5, #Q_USED + 4]    // which buffer, and how many bytes in it
-        bic w8, w8, w7                   // (the card's word: kept inside our buffers)
+        ldp w17, w2, [x5, #Q_USED + 4]   // which buffer, and how many bytes in it
+        bic w17, w17, w7                 // (the card's word: kept inside our buffers)
         add x1, x16, #Q_BUF
-        add x1, x1, x8, lsl #11          // the frame
+        add x1, x1, x17, lsl #11         // the frame
         sub w2, w2, #Q_HDR
         cmp w2, #1514
-        ccmp w2, w2, #0, hi              // eq: too long
-        b.eq 2f
-        str w2, [x28, #RXLEN]
-        mov x0, x25
-1:      ldp q0, q1, [x1], #32
-        stp q0, q1, [x0], #32
-        subs w2, w2, #32
-        b.pl 1b                          // (ends below zero: ne, and nothing changes that)
+        b.hi 2f                          // too long
+        rput
 2:      add x5, x16, x4, lsl #1          // The buffer goes back: the avail ring's next place
-        strh w8, [x5, #Q_AVAIL + 4]      // has the same number (the counts are N apart).
+        strh w17, [x5, #Q_AVAIL + 4]     // has the same number (the counts are N apart).
         add w3, w3, #1
         dmb ishst
         strh w3, [x16, #Q_AVAIL + 2]
-        b vtell
+        ldrh w6, [x16, #Q_USED + 2]      // Another?
+        add w5, w3, w7
+        cmp w6, w5, uxth
+        b.ne 1b
+        b vtell                          // (its ret is ours)
 
 // txbuf: x19 = where to build the next frame to send (2036 bytes; the 12 in front are the
-// card's and stay zero). Each frame has its own buffer, the next of N in a circle; while
-// the card still has all N, it is told (`txkick`) and waited for. Keeps every register
-// but x16, x17; keeps the flags. (virtio.s's.)
-txfull: mov x19, x30
-        bl txkick
-        mov x30, x19
-txbuf:  ldr x16, [x28, #VTX]             // queue 1
+// card's and stay zero), and the transmit queue is this processor's (TXLOCK) until `txgo`,
+// which must follow. Each frame has its own buffer, the next of N in a circle; while the
+// card still has all N, it is told and waited for. Whoever waits, for the queue or for the
+// card, sees to the frames that come meanwhile (`bdrain`), and then calls again: by going
+// back to the `bl` that brought it here, which is how this is to be called. Keeps x0-x15
+// (and x18 up); clobbers x16, x17, v0-v7 and the flags. (virtio.s's, the lock too: see there.)
+txbuf:  ldaxr w16, [x26]                 // TXLOCK (x26's first)
+        cbnz w16, txwait
+        stlxr w16, w26, [x26]            // (not 0)
+        cbnz w16, txbuf
+        ldr x16, [x28, #VTX]             // queue 1
         ldrh w17, [x16, #Q_AVAIL + 2]    // frames queued,
         ldrh w19, [x16, #Q_USED + 2]     // frames sent (16 bits of each count)
         ldr w16, [x28, #VTXK]
         sub w19, w17, w19
         add w19, w19, w16                // those the card has - N:
-        tbz w19, #15, txfull             // below zero unless it has them all
+        tbz w19, #15, 3f                 // below zero unless it has them all
         bic w17, w17, w16                // buffer = descriptor = ring place
         ldr x19, [x28, #VTXB]
         add x19, x19, x17, lsl #11
         ret
+3:      stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
+        mov x19, x30                     // card hears of what is queued (some other processor's
+        bl txnow                         // too, which may not have said yet)
+        mov x30, x19
+txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
+        b bdrain                         // by way of the frames that have come)
 
-// txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said. It goes out
-// with `txkick`. Keeps the flags and every register but x16, x17. (virtio.s's.)
+// txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said, and the queue
+// is free for the next (TXLOCK). It goes out with `txkick`. Keeps the flags and every
+// register but x16, x17. (virtio.s's.)
 txgo:   and x16, x19, #-0x100000         // the queue's megabyte (VTX), and in it
         bfxil x16, x19, #7, #13          // Q_DESC + 16 i, from Q_BUF + 2048 i: its descriptor
         add x17, x2, #Q_HDR
@@ -202,14 +213,16 @@ txgo:   and x16, x19, #-0x100000         // the queue's megabyte (VTX), and in i
         strh w17, [x16, #Q_AVAIL + 2]
         mov w17, #1
         strb w17, [x28, #TXK]
+        stlr wzr, [x26]                  // TXLOCK
         ret
 
-// txkick: tells the card that there are frames to send, if there are some it has not been
-// told about (TXK = 1) and it wants to be told. Keeps the flags and every register but
-// x16, x17. (virtio.s's.)
+// txkick: tells the card that there are frames to send, if this processor has queued some
+// that it has not told it about (TXK = 1) and the card wants to be told (txnow: whether we
+// have or not). Keeps the flags (`poll` counts on that) and every register but x16, x17.
+// (virtio.s's.)
 txkick: ldrb w17, [x28, #TXK]
         cbz w17, 9f
-        strb wzr, [x28, #TXK]
+txnow:  strb wzr, [x28, #TXK]
         ldr x16, [x28, #VTX]
         // falls through
 
@@ -227,10 +240,12 @@ vtell:  dmb ish                          // (what we wrote is there before we re
 // the top down. When there are none, the buffer is the generator's, and is waited for; when
 // it has given its last, it goes back to the generator, to be filled again while we use
 // them. A buffer that comes back with less than 8 bytes is the machine's end. Clobbers
-// x5, x6 and the flags (`rand` keeps x7).
+// x5, x6 and the flags (`rand` keeps x7). The generator is one for all the processors, and
+// so is all of this, the count too (Q_LEFT): `rand` has the lock around it (RNGL), or two
+// of them would take the same bytes.
 .macro vdraw
-        add x5, x28, #0x400, lsl #12     // the generator's queue's megabyte (x19 + 2 MiB at boot)
-        ldr w6, [x28, #VRNN]             // bytes of its buffer not yet taken
+        ldr x5, [x28, #VRNQ]             // the generator's queue's megabyte
+        ldr w6, [x5, #Q_LEFT]            // bytes of its buffer not yet taken
         cbnz w6, 2f
 1:      ldrh w6, [x5, #Q_USED + 2]       // none: until its used idx is our avail idx
         ldrh w4, [x5, #Q_AVAIL + 2]
@@ -241,7 +256,7 @@ vtell:  dmb ish                          // (what we wrote is there before we re
         and w6, w6, #0xff8
         cbz w6, reset
 2:      sub w6, w6, #8
-        str w6, [x28, #VRNN]
+        str w6, [x5, #Q_LEFT]
         add x4, x5, #Q_BUF
         add x4, x4, x6
         ldur x4, [x4, #-Q_HDR]

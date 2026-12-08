@@ -127,22 +127,25 @@ def test_setup():
         if c + 512 > (1 << hs) - 16: hs += 1
     assert hs == HS and c + 512 <= (1 << hs) - 16, "HS_SHIFT"
     def layout(lo, hi):
-        """start.asm's arithmetic (without its rings of frames, which other processors fill)."""
+        """start.asm's arithmetic (each processor's queue and ring: ours has the queue first)."""
         n = 1 << min(15, ((hi - lo) >> 17).bit_length() - 1)     # bsr, 15 at most
         v = {"HSP": lo, "HSMASK": n - 1, "TMMASK": 4 * n - 1}
         v["OOBASE"] = lo + (n << HS)                             # n handshake buffers
         v["TMF"] = v["OOBASE"] + (n << 11)                       # n places of 2 KiB
         v["TMT"] = v["TMF"] + (4 * n << 7)                       # 4 n SYNs of 128 bytes
         v["TQB"] = v["TMT"] + (4 * n << 2)                       # 4 n dwords
-        v["TT"] = v["TQB"] + (4 * n << 6)                        # 4 n waiting connections of 64 bytes
+        v["MYRING"] = v["TQB"] + (4 * n << 6)                    # 4 n waiting connections of 64 bytes,
+        v["RSTEP"] = (4 * n << 6) + (n + 1 << 11)                # a ring of n frames, 2 KiB in front:
+        v["TT"] = v["TQB"] + sym("MAXCPU") * v["RSTEP"]          # for each processor
         rest = hi - v["TT"]
         v["TT+8"] = min(rest >> (TSH + 11), CAP)                 # buckets of BUCKET * TSLOT = 2048 bytes
         v["PT"] = v["TT"] + (v["TT+8"] << 11)
         v["PT+8"] = min((rest - (v["TT+8"] << 11)) // (BUCKET * PSLOT), CAP)
         return v
     def at(name): return sym(name[:-2]) + 8 if name.endswith("+8") else sym(name)
+    def fmt(name): return "<I" if name.endswith("MASK") or name == "RSTEP" else "<Q"
     def put(img, v):
-        for name, x in v.items(): struct.pack_into("<I" if name.endswith("MASK") else "<Q", img, at(name), x)
+        for name, x in v.items(): struct.pack_into(fmt(name), img, at(name), x)
     r, MiB, PAT, cases = Run(), 1 << 20, 0x5a5a5a5aa5a5a5a5, []
     part = lambda run, label, **kw: run.call("tpart", 0, 0, 0, 0, 0, 0, 0, sym(label), **kw)
     frq = r.call("tfrq")
@@ -180,14 +183,14 @@ def test_setup():
         t, v, got = "%s %#x..%#x: " % (label, lo, hi), layout(lo, hi), r.res[i][2]
         img = bytearray(struct.pack("<Q", PAT if label == "tables" else 0) * (0xe0 // 8))
         v["CNTDIV"] = r.res[frq][0] >> 11
-        g = lambda name: struct.unpack_from("<I" if name.endswith("MASK") else "<Q", got, at(name))[0]
+        g = lambda name: struct.unpack_from(fmt(name), got, at(name))[0]
         for name, x in v.items():
             if g(name) != x: fail(t + "%s = %#x, not %#x" % (name, g(name), x))
         put(img, v)                                              # (what else is there stays as it was:
         if label == "tables" and got != img: fail(t + "another variable changed")  # `tables` writes no more)
         n = g("HSMASK") + 1                                      # the parts, one behind the other, in the space:
         edges = [g(x) for x in ("HSP", "OOBASE", "TMF", "TMT", "TQB", "TT", "PT")] + [g("PT") + g("PT+8") * PB]
-        sizes = [n << HS, n << 11, 4 * n * 128, 4 * n * 4, 4 * n * 64, g("TT+8") * TB]
+        sizes = [n << HS, n << 11, 4 * n * 128, 4 * n * 4, sym("MAXCPU") * g("RSTEP"), g("TT+8") * TB]
         ok = n & (n - 1) == 0 and n <= 1 << 15 and n << 17 <= hi - lo and (n == 1 << 15 or n << 18 > hi - lo)
         ok = ok and g("TMMASK") == 4 * n - 1 and edges[0] == lo and edges[-1] <= hi
         ok = ok and [b - a for a, b in zip(edges, edges[1:])][:6] == sizes
@@ -567,12 +570,14 @@ def test_curves():
             print("FAIL %s: how long it takes depends on what it is given:" % n, sorted(took))
     return bad
 
-def wire(frames, cap=0, lazy=0, block=0x44000000, wait=60):
+def wire(frames, cap=0, lazy=0, block=0x44000000, wait=60, ring=256):
     """`tnic` (test/drv.s) on virtio.s, with QEMU's virtio-net and this process at the other
     end of its wire (a pair of datagram sockets: a datagram is a frame). Every frame of up
     to 1514 bytes must come back with its addresses swapped and its other bytes one higher,
     in order, and nothing else; the notes must have each one's length and sum; MAC must be
     the device's. cap: the most buffers a queue gets (0: `nicinit`'s 256); lazy: see `tnic`.
+    The frames wait in a ring of `ring` places (`drain`): one that finds it full is lost, so
+    never more than that are under way (as with clients, who wait for their answers).
     Returns failures."""
     mac = bytes.fromhex("525400123456")
     ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -581,17 +586,23 @@ def wire(frames, cap=0, lazy=0, block=0x44000000, wait=60):
     notes = b"".join(struct.pack("<2I", len(f), sum(f)) for f in frames if len(f) <= 1514)
     r, got = Run(), []
     at = r.space(len(notes))
-    r.call("tnic", block, cap, len(want) - 1, at, lazy, dump=(at, len(notes)), want=notes, name="notes")
+    poke(r, bss("MYRING"), struct.pack("<Q", block + 0x200000))
+    poke(r, bss("HSMASK"), struct.pack("<I", ring - 1))
+    kept = r.call("tnic", block, cap, len(want) - 1, at, lazy, dump=(at, len(notes)), want=notes, name="notes")
     r.call("tnop", dump=(bss("MAC"), 6), want=mac, name="MAC")
     r.call("tnop", dump=(bss("TXK"), 1), want=b"\0", name="TXK")
     def during(p):
         ours.setblocking(False)
-        sent, end = 0, time.time() + wait
+        sent, good, end = 0, 0, time.time() + wait
         while len(got) < len(want) and time.time() < end:
-            rd, wr, _ = select.select([ours], [ours] if got and sent < len(frames) else [], [], 0.05)
+            go = got and sent < len(frames) and good - (len(got) - 1) < ring - 8
+            rd, wr, _ = select.select([ours], [ours] if go else [], [], 0.05)
             try:
                 if rd: got.append(ours.recv(4096))
-                if wr: sent += ours.send(frames[sent]) > 0
+                if wr:
+                    ours.send(frames[sent])
+                    good += len(frames[sent]) <= 1514
+                    sent += 1
             except BlockingIOError: pass
             if p.poll() is not None and not rd: break
         end = time.time() + 0.3                 # nothing more may come
@@ -600,7 +611,7 @@ def wire(frames, cap=0, lazy=0, block=0x44000000, wait=60):
         "-global", "virtio-mmio.force-legacy=false", "-netdev", "socket,id=n0,fd=%d" % theirs.fileno(),
         "-device", "virtio-net-device,netdev=n0,mac=" + mac.hex(":")])
     ours.close(); theirs.close()
-    if r.res[0][0]: bad += 1; print("FAIL txbuf, txgo, txkick: %d registers or flags not kept" % r.res[0][0])
+    if r.res[kept][0]: bad += 1; print("FAIL txbuf, txgo, txkick: %d registers or flags not kept" % r.res[kept][0])
     if got != want:
         bad += 1
         n = next((i for i, (g, w) in enumerate(zip(got, want)) if g != w), min(len(got), len(want)))
@@ -608,7 +619,7 @@ def wire(frames, cap=0, lazy=0, block=0x44000000, wait=60):
     return bad
 
 def test_virtio():
-    """nicinit, nicrx, txbuf, txgo, txkick: frames of 60, 61, 1000, 1514 bytes; too long ones
+    """nicinit, drain (with ringn, ringd), txbuf, txgo, txkick: frames of 60, 61, 1000, 1514 bytes; too long ones
     (1515, 2000: dropped by us; 3000: by the device) among them; 600 in a row, round rings
     of 256 and of 16 more than once, with the device told when nothing comes and only when
     all transmit buffers are its; 66,000 short ones, past the end of the rings' 16-bit counts."""
@@ -1956,11 +1967,13 @@ class Tm:
         self.m = {"b0": [BSS, bytearray(b[:0x38])], "b1": [BSS + 0x40, bytearray(b[0x40:])],
                   "q": [env["TQB"], bytearray(64 * n)], "tmt": [env["TMT"], bytearray(4 * n)],
                   "tmf": [env["TMF"], bytearray(128 * n)], "fr": [bss("FR_OFF"), bytearray(128)],
+                  "rx": [bss("RXLEN"), bytearray(4)],            # (in front of FR: P_LEN)
                   "slot": [slot, bytearray(sym("TSLOT"))], "dbg": [bss("DBG"), bytearray(32)]}
         self.hko, self.path = bytes(16), []
     def did(self, what): self.path.append(what)                  # (which way a routine went)
     def at(self, name, off=0):           # a variable or a field: which stretch, where in it
         if name in self.m: return self.m[name][1], off
+        if name == "RXLEN": return self.m["rx"][1], off
         a = sym(name) + off
         return (self.m["b0"][1], a) if a < 0x38 else (self.m["b1"][1], a - 0x40)
     def get(self, name, off=0, n=4):
@@ -1976,7 +1989,7 @@ class Tm:
         b, a, n = self.set(name, x, off, n)
         base = next(v[0] for v in self.m.values() if v[1] is b)
         poke(self.r, base + a, b[a:a + n])
-    def check(self, name, which=("b0", "b1", "q", "fr", "slot", "dbg")):
+    def check(self, name, which=("b0", "b1", "q", "fr", "rx", "slot", "dbg")):
         for k in which:
             self.r.call("tnop", dump=(self.m[k][0], len(self.m[k][1])), want=bytes(self.m[k][1]), name="%s: %s" % (name, k))
     def trash(self): self.set("dbg", self.get("dbg", 24, 8) + 1, 24, 8)   # (a mock was called)
@@ -2049,12 +2062,12 @@ class Tm:
         self.set("TNOW", now)
         self.set("NOW", now >> 17, n=1)
         hand, fr = self.get("THAND"), self.m["fr"][1]
-        while True:
+        for look in range(8):            # (eight places from where the hand is: one processor)
             p, hand = hand & self.mask, hand + 1
             self.set("THAND", hand)
             t = self.get("tmt", 4 * p)
             if t and (now - t + (1 << 31)) % (1 << 32) - (1 << 31) >= 512: break
-            if hand & 7 == 0: return self.did("none due")
+        else: return self.did("none due")
         if now == self.get("TLAST"): return self.did("one this tick")
         self.did("answered")
         self.set("TLAST", now)
@@ -2126,7 +2139,7 @@ def timer_syns(r, t, look, kept3, rnd):
         t.put("TNOW", now)
         kept3("tnote", name)
         t.tnote()
-        t.check(name, ("b0", "b1", "tmt", "tmf", "fr"))
+        t.check(name, ("b0", "b1", "tmt", "tmf", "fr", "rx"))
         return int.from_bytes(t.hko[12:], "little") & t.mask, bytes(fr)
     for i in range(36):
         noted((54, 74, 120, 121, 200, 60)[i % 6] if i < 24 else 54 + rnd(1) % 67, i // 6 % 4 if i < 24 else rnd(1) % 4,
@@ -2134,7 +2147,8 @@ def timer_syns(r, t, look, kept3, rnd):
     t.put("CNTDIV", 1 << 62, n=8)
     for i in range(70):                  # tidle: eight places, with what may be in them
         hand = rnd(4)
-        g = (hand & t.mask & ~7) * 4     # (the group of eight that `tidle` gets to, or to the end of)
+        if hand & t.mask > t.mask - 7: hand -= 8
+        g = (hand & t.mask) * 4          # (the eight places that `tidle` gets to, or to the end of)
         times = [pick(0, 0, 0, 1, -1, -100, -511, -512, -600, 1 << 31, (1 << 31) + 513, rnd(4)) % M for _ in range(8)]
         if i < 8: times = [0] * 8
         t.put("tmt", struct.pack("<8I", *times), g)
@@ -2144,7 +2158,7 @@ def timer_syns(r, t, look, kept3, rnd):
         t.put("TLAST", pick(0, 7, rnd(4) | 1, rnd(4) | 1))
         r.call("tidle", s={24: rnd(8)}, name="tidle %d" % i)
         t.tidle(0)
-        t.check("tidle %d (%s)" % (i, t.path[-1]), ("b0", "b1", "tmt", "tmf", "fr", "dbg"))
+        t.check("tidle %d (%s)" % (i, t.path[-1]), ("b0", "b1", "tmt", "tmf", "fr", "rx", "dbg"))
     for i in range(6):                   # and a SYN from `tnote` to `tcp_sums`: as it came
         n = (74, 54, 120, 66, 74, 90)[i]
         p, fr = noted(n, (0, 0, 1, 2, 0, 0)[i], -600 - i, "tnote before tidle %d" % i)
@@ -2153,7 +2167,7 @@ def timer_syns(r, t, look, kept3, rnd):
         t.put("TLAST", 1)
         r.call("tidle", name="tidle after tnote %d" % i)
         t.tidle(0)
-        t.check("tidle after tnote %d" % i, ("b0", "b1", "tmt", "tmf", "fr", "dbg"))
+        t.check("tidle after tnote %d" % i, ("b0", "b1", "tmt", "tmf", "fr", "rx", "dbg"))
         want = fr[:38] + fr[38:42][::-1] + fr[42:46][::-1] + fr[46:n]
         assert t.path[-1] == "answered" and bytes(t.m["fr"][1][:n]) == want and t.get("dbg", 6, 1) == (1, 1, 2, 3, 1, 1)[i]
         assert t.get("dbg", 8) == (fr[46] >> 4) * 4 and t.get("dbg", 12) == n | (1, 1, 2, 3, 1, 1)[i] << 16
@@ -2421,10 +2435,795 @@ def test_tcpnet():
     for s in keep: s.close()
     return bad + tcpnet_check(r, raw, lo, req, got, front)
 
+# ---- ip6.s, and what conn.s, seg.s and tcp.s do for a frame that came over IPv6 ------------
+def prf6_model(hks, addr, ports):
+    """conn.s's `prf6` (and `find6`): of the client's 16 bytes, and through the cipher a second
+    time with the ports (four bytes, as the frame has them) over the first word."""
+    h = aes_rk(hks, addr)
+    return aes_rk(hks, bytes(a ^ b for a, b in zip(h, ports + bytes(12))))
+def sum6(src, dst, nh, body):
+    """The checksum of TCP or ICMPv6 over IPv6's pseudo header: 0 if body has the right one."""
+    return inet(src + dst + struct.pack(">IHBB", len(body), 0, 0, nh) + body)
+def summed6(src, dst, nh, body, at):
+    """body with that checksum at `at`."""
+    body = body[:at] + bytes(2) + body[at + 2:]
+    return body[:at] + struct.pack("<H", sum6(src, dst, nh, body)) + body[at + 2:]
+def frame6(src, dst, nh, body, hop=64, version=6, length=None, mac=None, flow=0):
+    """A frame of IPv6 as it comes: to whatever card, from the card `mac`."""
+    hdr = struct.pack(">IHBB", version << 28 | flow, len(body) if length is None else length, nh, hop)
+    return os.urandom(6) + (mac or os.urandom(6)) + b"\x86\xdd" + hdr + src + dst + body
+def tcp6_body(src, dst, sport, dport=443, seq=0, ack=0, fl=0x10, win=0x1000, opt=b"", data=b""):
+    """A TCP segment with its checksum over IPv6."""
+    t = struct.pack(">HHIIBBHHH", sport, dport, seq, ack, 5 + len(opt) // 4 << 4, fl, win, 0, 0) + opt + data
+    return summed6(src, dst, 6, t, 16)
+def as_tcp6(f, hks):
+    """f, a frame of TCP over IPv6 for us, as `tcp6` and `find` leave it in FR (ip6.asm): the
+    segment 20 bytes down, the client's address at 14 to 25 and 30 to 33, at P_IP what stands
+    for the client in a slot (32 bits of its hash, never 0), and no second byte of the type
+    (T_VAIN in an image with IPv6). P_SEQ and P_ACK are as they came."""
+    src, seg = f[22:38], f[54:54 + int.from_bytes(f[18:20], "big")]
+    h = prf6_model(hks, src, seg[:4])
+    return f[:12] + b"\x86\x00" + src[:12] + bytes([h[12] | 1]) + h[13:16] + src[12:] + seg, h
+def segment6(mac, ours, f, rest, fr, seq, ack, flags, data, syn=False):
+    """Is f the segment with these numbers, flags and bytes over IPv6, for the sender of fr (a
+    frame as `as_tcp6` has it), and nothing written behind it?"""
+    if len(f) != 74 + len(data) or rest != b"\xee" * len(rest): return False
+    ip, tcp = f[14:54], f[54:]
+    ok = f[:14] == fr[6:12] + mac + b"\x86\xdd"
+    ok &= ip[:4] == b"\x60\0\0\0" and ip[4:8] == struct.pack(">HBB", len(tcp), 6, 64)
+    ok &= ip[8:24] == ours and ip[24:40] == fr[14:26] + fr[30:34]
+    ok &= tcp[:4] == fr[36:38] + fr[34:36] and tcp[4:12] == struct.pack(">II", u32(seq), u32(ack))
+    ok &= tcp[12] == (5 + (len(data) // 4 if syn else 0)) << 4 and tcp[13] == flags
+    ok &= tcp[14:16] == b"\xff\xff" and tcp[18:20] == b"\0\0" and tcp[20:] == data
+    return ok and sum6(ip[8:24], ip[24:40], 6, tcp) == 0
+
+def test_ip6():
+    """An image with an IPv6 address (make IP6=...). `tcp6`: a frame of TCP over IPv6 for our
+    address becomes the frame all of `tcp` knows, and what is not one gets nothing; a SYN gets
+    its SYN-ACK over IPv6 (`tcp_seg`: the header, the checksum, 1440 in its option), with the
+    cookie of the client's address and ports (`prf6`, `find`), and never notes more than 1,220
+    bytes a segment; the ack makes the slot, 1,220 at most also where it says 1440. `nd`: who
+    asks for our address gets the advertisement, and nobody else anything. IPv4 as ever."""
+    import socket
+    env, r, bad, checks = table_env(), Run(), 0, []
+    table_setup(r)
+    def fail(what):
+        nonlocal bad
+        bad += 1
+        if bad <= 8: print("FAIL ip6: " + what)
+    rnd, FR, nbt, TSLOT = os.urandom, bss("FR_OFF"), 2, sym("TSLOT")
+    num = lambda n: int.from_bytes(rnd(n), "little")
+    hks, mac, ours = rnd(176), rnd(6), socket.inet_pton(socket.AF_INET6, open(build + "/ip6").read().strip())
+    poke(r, bss("HKS"), hks)
+    poke(r, bss("MAC"), mac)
+    poke(r, bss("TT", 8), struct.pack("<Q", nbt))
+    r.call("tnop", dump=(ro("IP6"), 16), want=ours, name="IP6")
+    synop6 = bytes([2, 4, 1440 >> 8, 1440 & 255, 1, 3, 3, 0])
+    r.call("tnop", dump=(ro("SYNOPT") - 8, 8), want=synop6, name="SYNOP6")
+    assert sym("T_VAIN") == 13, "an image with IPv6 has T_VAIN where the type's second byte is"
+    def came(f, name, tail=b"\xa5" * 24):
+        """The frame f has come, and `tcp` has it (behind it in FR: tail, which is not the
+        frame's). Returns what to look at afterwards: the registers' call, the frames', and
+        FR's with RXLEN behind it."""
+        poke(r, FR, f + tail)
+        poke(r, bss("RXLEN"), struct.pack("<I", len(f)))
+        i, j, k = sends(r, "tcp")
+        g = r.call("tcpl", r.data(struct.pack("<7Q", r.fr2, FR, 2048, r.fr2 + 2048, bss("RXLEN"), 4, 0)), name=name)
+        return j, k, r.call("tnop", dump=(r.fr2, 2052), name=name + ": FR")
+    r.fr2 = r.space(2064)
+    def nothing(f, name, tail=b"\xa5" * 24, late=False):
+        """f gets no answer, and is left alone but for bytes 20 and 21 (where the checksum is
+        summed: `tcp6`); RXLEN too. (late: it is `tcp` that drops it, as `tcp6` left it.)"""
+        j, k, g = came(f, name, tail)
+        checks.append(lambda: (lambda fr: sent(r, k) == [] and kept(r, j) and (late or fr[:20] + fr[22:len(f) + 24] == f[:20] + f[22:] + tail
+                               and fr[2048:] == struct.pack("<I", len(f))))(r.res[g][2]) or fail(name))
+    def syn(src, sport, mss, shift=None, dst=ours, port=443, **kw):
+        """A SYN over IPv6 that says it takes mss bytes a segment, and its sequence number."""
+        isn = num(4)
+        opt = bytes([2, 4, mss >> 8, mss & 255]) + (bytes([1, 3, 3, shift]) if shift is not None else b"")
+        return frame6(src, dst, 6, tcp6_body(src, dst, sport, port, isn, 0, 2, 0xffff, opt), **kw), isn
+    def cookie(h, isn, size, shift):
+        return u32(((struct.unpack_from("<I", h, 8)[0] ^ isn << 14) & 0xffffffc0) + size + 4 * min(shift or 0, 14))
+    # tcp6: a SYN, as it lies in FR afterwards, and the SYN-ACK it gets
+    clients = []
+    for mss, size, shift in ((1440, 2, 7), (1460, 2, None), (9000, 2, 14), (1220, 2, 0), (1219, 1, 3), (536, 1, None), (535, 0, 1)):
+        src, sport = rnd(16) if mss != 1220 else rnd(8) + bytes(4) + rnd(4), num(2) | 1024   # (one with zeros where P_IP is at first)
+        f, isn = syn(src, sport, mss, shift)
+        j, k, g = came(f, "SYN %d" % mss)
+        fr, h = as_tcp6(f, hks)
+        ck = cookie(h, isn, size, shift)
+        was = fr[:38] + struct.pack("<II", isn, 0) + fr[46:] + f[len(fr):] + b"\xa5" * 24
+        checks.append(lambda j=j, k=k, g=g, fr=fr, was=was, a=(ck, isn + 1, 0x12, synop6[:8 if shift else 4], True), t=(mss, len(f)): (
+            r.res[g][2][:len(was)] == was and r.res[g][2][2048:] == struct.pack("<I", t[1] - 20)
+            or fail("tcp6: FR after a SYN of %d (%d bytes)" % t),
+            len(sent(r, k)) == 1 and segment6(mac, ours, *sent(r, k)[0], fr, *a) and kept(r, j)
+            or fail("the SYN-ACK for a SYN of %d: %s" % (t[0], [f.hex() for f, _ in sent(r, k)]))))
+        clients.append((src, sport, isn, ck, size, shift, fr, h))
+    # ... and what is not TCP over IPv6 for our address, all of it, its checksum right: nothing
+    src, sport = rnd(16), num(2) | 1024
+    body = tcp6_body(src, ours, sport, 443, num(4), 0, 2, 0xffff, bytes([2, 4, 5, 160]))
+    flip = lambda b, at, bit=1: b[:at] + bytes([b[at] ^ bit]) + b[at + 1:]
+    for name, f in [("version %d" % v, frame6(src, ours, 6, body, version=v)) for v in (0, 4, 7, 14)] + \
+                   [("behind another header (hop by hop)", frame6(src, ours, 0, bytes([6, 0, 1, 4, 0, 0, 0, 0]) + body)),
+                    ("a fragment", frame6(src, ours, 44, bytes([6, 0, 0, 0]) + rnd(4) + body)),
+                    ("UDP", frame6(src, ours, 17, body)), ("ICMPv6's number, TCP's bytes", frame6(src, ours, 58, body, hop=255)),
+                    ("a wrong checksum", frame6(src, ours, 6, flip(body, 16))),
+                    ("a wrong byte", frame6(src, ours, 6, flip(body, 23, 0x80))),
+                    ("a length that is more than came", frame6(src, ours, 6, body, length=len(body) + 1)),
+                    ("a length of 65535", frame6(src, ours, 6, body, length=65535)),
+                    ("cut short", frame6(src, ours, 6, body)[:-1]),
+                    ] + \
+                   [("for another address (byte %d)" % at, frame6(src, flip(ours, at, 1 << at % 8), 6,
+                     tcp6_body(src, flip(ours, at, 1 << at % 8), sport, 443, 1, 0, 2, 0xffff))) for at in range(16)]:
+        nothing(f, "tcp6: " + name)
+    f = frame6(src, ours, 6, body)                               # (what lies behind a frame is not the frame's)
+    for n in (1, 4, 20, 24): nothing(f[:-n], "tcp6: cut short by %d, the rest behind it" % n, f[-n:] + rnd(24 - n))
+    hdr = struct.pack(">HHIIBBHHH", sport, 443, 1, 0, 0x50, 2, 0xffff, 0, 0)
+    for n in (0, 4, 16, 19):                                     # (less than TCP's header, its sum right: what would be
+        t = hdr[:n]                                              # taken for a header is the frame before: `.Lsums` asks)
+        a = src[:14] + struct.pack("<H", inet(src[:14] + bytes(2) + ours + struct.pack(">IHBB", n, 0, 0, 6) + t))
+        assert sum6(a, ours, 6, t) == 0
+        nothing(frame6(a, ours, 6, t), "%d bytes of TCP" % n, hdr[n:] + rnd(24), late=True)
+    f = frame6(src, ours, 6, body) + rnd(7)                      # (bytes behind it, as a card may leave them, do not count)
+    j, k, g = came(f, "SYN with a tail")
+    checks.append(lambda k=k, fr=as_tcp6(f, hks)[0]: len(sent(r, k)) == 1 and sent(r, k)[0][0][54:58] == fr[36:38] + fr[34:36]
+                  and sent(r, k)[0][0][67] == 0x12 or fail("tcp6: a SYN with bytes behind it"))
+    # The ack that follows a SYN-ACK makes the slot: whose it is (32 bits of the hash, the port),
+    # and 1,220 bytes a segment at most, also for a client whose ack says the SYN-ACK noted more
+    tt = lambda: r.call("tnop", dump=(env["TT"], nbt * 16 * TSLOT), name="the table")
+    def slots(g, h):
+        """The slots of the hash's two buckets, as call g dumped the table."""
+        w, t = struct.unpack("<II", h[:8]), r.res[g][2]
+        at = sorted({((a << 32 | b) * nbt >> 64) * 16 * TSLOT for a, b in (w, w[::-1])})
+        return [t[o:o + TSLOT] for b in at for o in range(b, b + 16 * TSLOT, TSLOT)]
+    C = lambda b, n, k: struct.unpack_from(k, b, sym(n))[0]
+    for n, (src, sport, isn, ck, size, shift, fr, h) in enumerate(clients):
+        says = (ck | 3) if n & 1 else ck                          # (every second one: "1440 was noted")
+        f = frame6(src, ours, 6, tcp6_body(src, ours, sport, 443, isn + 1, says + 1, 0x10, 0x200))
+        j, k, _ = came(f, "the ack %d" % n)
+        g, me = tt(), bytes([h[12] | 1]) + h[13:16] + struct.pack(">H", sport)
+        want = (min(says & 3, 2) << 2, min(shift or 0, 14) << 4, u32(isn + 1), u32(says + 1), u32(says + 1))
+        checks.append(lambda j=j, k=k, g=g, h=h, me=me, want=want, n=n: (lambda mine: sent(r, k) == [] and len(mine) == 1 and (
+            C(mine[0], "C_FLG", "B") & 0x0c, C(mine[0], "C_FL2", "B") & 0xf0, C(mine[0], "C_NXT", "<I"), C(mine[0], "C_SND", "<I"),
+            C(mine[0], "C_ACK", "<I")) == want and kept(r, j) or fail("the slot of client %d: %s, want %s" % (n, [m[:40].hex() for m in mine], want))
+            )([b for b in slots(g, h) if b[:6] == me]))
+    # prf6: the hash of a frame as it came. find: the same of the frame as `tcp6` leaves it, in
+    # HKO; P_IP; the client's slot, and none for a client that differs in one bit of its address
+    # (wherever in its three pieces) or of its port
+    keep, out = r.space(48), r.space(16)
+    for n, (src, sport, isn, ck, size, shift, fr, h) in enumerate(clients):
+        f = frame6(src, ours, 6, tcp6_body(src, ours, sport) + rnd(n))
+        r.call("tv0", 0, r.data(f), 0, 0, 0, 0, out, sym("prf6"), dump=(out, 16), want=h, name="prf6 %d" % n)
+        known = fr[:26] + rnd(4) + fr[30:64]                     # (P_IP: whatever it was, `find` says)
+        for name, x, hit in (("its client", known, True), ("another address", flip(known, (14, 21, 22, 25, 30, 33, 17)[n], 1 << n), False),
+                             ("another port", flip(known, 34 + n % 2, 0x10), False)):
+            poke(r, FR, x)
+            x24 = num(8)
+            i = r.call("tcon", 1, 2, 3, 4, 5, 0, keep, sym("find"), s={24: x24}, dump=(keep, 48), name="find")
+            a, b, g = r.call("tnop", dump=(FR, 64)), r.call("tnop", dump=(bss("HKO"), 16)), tt()
+            hx = prf6_model(hks, x[14:26] + x[30:34], x[34:38])
+            def look(i=i, a=a, b=b, g=g, x=x, hx=hx, hit=hit, t=(name, n)):
+                got, me = struct.unpack("<6Q", r.res[i][2]), bytes([hx[12] | 1]) + hx[13:16]
+                at = [o for o in range(0, nbt * 16 * TSLOT, TSLOT) if r.res[g][2][o:o + 6] == me + x[34:36]]
+                ok = r.res[a][2][:len(x)] == x[:26] + me + x[30:] and r.res[b][2] == hx and got[:4] == (1, 2, 3, 4)
+                ok &= (r.res[i][1] & CFL == 0 and got[5] == env["TT"] + at[0]) if hit else (r.res[i][1] & CFL != 0 and at == [])
+                ok or fail("find for %s (%d)" % t)
+            checks.append(look)
+    # tcp_seg, tcp_send: the frame that goes back over IPv6, field by field, and its checksum
+    def came6(a=None):
+        """A frame of TCP over IPv6 that came (from a), as it is in FR (its first 64 bytes)."""
+        a = a or rnd(16)
+        fr = as_tcp6(frame6(a, ours, 6, tcp6_body(a, ours, num(2), 443, data=rnd(40))), hks)[0]
+        poke(r, FR, fr[:64])
+        return fr
+    hi = lambda x: x | num(4) << 32
+    for n, flags in [(n, f) for n in (0, 1, 2, 3, 5, 7, 8, 9, 13, 100, 536, 1219, 1220) for f in (0x10, 0x18, 0x19)] + \
+                    [(0, 0x04), (0, 0x14), (0, 0x11), (4, 0x12), (8, 0x12)]:
+        fr, data = came6(), synop6[:n] if flags & 2 else rnd(n)    # (a SYN-ACK: given SYNOPT, it says 1440)
+        seq, ack = num(4), num(4)
+        at = ro("SYNOPT") if flags & 2 else r.data(data + rnd(8))
+        i, j, k = sends(r, "tcp_seg", ack, at, n, hi(seq), hi(flags), s={24: 0x24})
+        checks.append(lambda j=j, k=k, a=(fr, seq, ack, flags, data, flags & 2 != 0), t=(n, flags): (
+            len(sent(r, k)) == 1 and segment6(mac, ours, *sent(r, k)[0], *a) and kept(r, j, but=(19,))
+            or fail("tcp_seg over IPv6: %d bytes, flags %x" % t)))
+    for a in (b"\xff" * 16, rnd(8) + b"\xff" * 8, b"\xff" * 8 + rnd(8), bytes(15) + b"\1"):   # (every carry of the sum)
+        for n in (0, 1220):
+            fr, data, seq, ack = came6(a), b"\xff" * n, num(4), num(4)
+            i, j, k = sends(r, "tcp_seg", ack, r.data(data + rnd(8)), n, hi(seq), hi(0x18), s={24: 0x24})
+            checks.append(lambda j=j, k=k, a=(fr, seq, ack, 0x18, data), t=(n, a.hex()): (
+                len(sent(r, k)) == 1 and segment6(mac, ours, *sent(r, k)[0], *a) and kept(r, j, but=(19,))
+                or fail("tcp_seg over IPv6: %d bytes to %s" % t)))
+    for m, mss in enumerate((216, 536, 1220)):
+        for n in (0, 1, mss - 1, mss, mss + 1, 2 * mss, 2 * mss + 7, 3 * mss + 1):
+            for flags, defer in ((0x10, 0), (0x18, 2), (0x11, 2), (0x19, 0)):
+                fr, data, flg = came6(), rnd(n), m << 2 | defer | (0xe1 & rnd(1)[0])
+                seq, nxt = num(4), num(4)
+                slot = r.data(rnd(4) + b"\x12\x34" + bytes([flg]) + rnd(1) + struct.pack("<I", nxt) + rnd(116))
+                i, j, k = sends(r, "tcp_send", 0x70, r.data(data), n, hi(seq), flags, s={24: slot})
+                if flags & 1 or n: flg = flg & ~2 | (2 if n > mss and not flags & 1 else 0)   # (seg.asm, `tcp_send`)
+                ack, cut = nxt - (flg >> 1 & 1), [data[o:o + mss] for o in range(0, max(n, 1), mss)]
+                want = [(fr, seq + o * mss, ack, flags if o == len(cut) - 1 else 0x10, c) for o, c in enumerate(cut)]
+                checks.append(lambda j=j, k=k, want=want, t=(mss, n, flags, defer): (
+                    len(sent(r, k)) == len(want) and all(segment6(mac, ours, *f, *w) for f, w in zip(sent(r, k), want))
+                    and kept(r, j, but=(19,)) or fail("tcp_send over IPv6: mss %d, %d bytes, flags %x, F_DEFER %d" % t)))
+    # nd: who has our address? The advertisement, byte for byte (RFC 4861), and nothing of the
+    # question in it but its sender's addresses; whoever asks otherwise, or something else: nothing
+    def ns(target=ours, src=None, dst=None, typ=135, code=0, opt=True, cut=None, wrong=False, **kw):
+        src, card = rnd(16) if src is None else src, rnd(6)
+        dst = dst or bytes.fromhex("ff0200000000000000000001ff") + target[13:]
+        body = (struct.pack(">BBHI", typ, code, 0, num(4)) + target + (b"\x01\x01" + card if opt else b""))[:cut]
+        body = summed6(src, dst, 58, body, 2)
+        return frame6(src, dst, 58, flip(body, 9) if wrong else body, **{"hop": 255, "mac": card, **kw})
+    adv = lambda f: f[6:12] + mac + b"\x86\xdd\x60\0\0\0\0\x20\x3a\xff" + ours + f[22:38] + summed6(
+        ours, f[22:38], 58, b"\x88\0\0\0\x60\0\0\0" + ours + b"\x02\x01" + mac, 2)
+    for name, f in (("asked of all that end as we do", ns()), ("asked at our own address", ns(dst=ours)),
+                    ("without the asker's card", ns(opt=False)), ("with a flow label", ns(flow=0xabcdef)),
+                    ("from a link's own address", ns(src=bytes.fromhex("fe80") + bytes(6) + rnd(8))),
+                    ("with more behind it", ns() + rnd(9))):
+        j, k, g = came(f, "nd")
+        checks.append(lambda j=j, k=k, g=g, f=f, name=name: (
+            sent(r, k)[:1] == [(adv(f), b"\xee" * (2040 - 86))] and len(sent(r, k)) == 1 and kept(r, j)
+            and r.res[g][2][:20] + r.res[g][2][22:len(f)] == f[:20] + f[22:] and r.res[g][2][2048:] == struct.pack("<I", len(f))
+            or fail("nd: %s: %s" % (name, [x.hex() for x, _ in sent(r, k)]))))
+    for name, f in [("one that has passed a router (%d hops left)" % hop, ns(hop=hop)) for hop in (254, 64, 1, 0)] + \
+                   [("a question for another address (byte %d)" % at, ns(flip(ours, at, 0x80 >> at % 8))) for at in range(16)] + \
+                   [("a wrong checksum", ns(wrong=True)), ("one cut short (23 bytes)", ns(cut=23)), ("one cut short (8 bytes)", ns(cut=8)),
+                    ("one that says more than came", ns(length=33)), ("one from nobody", ns(src=bytes(16))),
+                    ("an echo request", ns(typ=128)), ("a router's advertisement", ns(typ=134)), ("an advertisement", ns(typ=136)),
+                    ("a solicitation of another code", ns(code=1)), ("a router's question", ns(typ=133)),
+                    ("version 4", ns(version=4))]:
+        nothing(f, "nd: " + name)
+    nothing(ns(cut=23), "nd: one cut short, our address's last byte behind it", ours[15:] + rnd(23))
+    f = ns()
+    for n in (1, 8, 9): nothing(f[:-n], "nd: cut short by %d, the rest behind it" % n, f[-n:] + rnd(24 - n))
+    # IPv4 in the same image, as ever: 1440 where the client takes it, noted and kept; the window's shift
+    our4, c4 = socket.inet_aton(open(build + "/ip").read().strip() or "10.0.2.15"), rnd(3) + b"\x07"
+    def frame4(sport, seq, ack, fl, opt=b""):
+        t = struct.pack(">HHIIBBHHH", sport, 443, seq, ack, 5 + len(opt) // 4 << 4, fl, 0xffff, 0, 0) + opt
+        t = t[:16] + struct.pack("<H", inet(c4 + our4 + struct.pack(">HH", 6, len(t)) + t)) + t[18:]
+        return rnd(12) + b"\x08\x00" + struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(t), num(2), 0x4000, 64, 6, num(2)) + c4 + our4 + t
+    isn, sport = num(4), num(2) | 1024
+    f = frame4(sport, isn, 0, 2, bytes([2, 4, 1460 >> 8, 1460 & 255, 1, 3, 3, 9]))
+    h = prf_model(hks, f)
+    ck = cookie(h, isn, 3, 9)
+    j, k, _ = came(f, "SYN over IPv4")
+    checks.append(lambda j=j, k=k, f=f, a=(ck, isn + 1, 0x12, bytes([2, 4, 1460 >> 8, 1460 & 255, 1, 3, 3, 0]), True): (
+        len(sent(r, k)) == 1 and segment(mac, *sent(r, k)[0], f, *a) and kept(r, j) or fail("the SYN-ACK over IPv4")))
+    j, k, _ = came(frame4(sport, isn + 1, ck + 1, 0x10), "the ack over IPv4")
+    g = tt()
+    checks.append(lambda k=k, g=g, h=h, me=c4 + struct.pack(">H", sport), want=(12, 0x90, u32(isn + 1), u32(ck + 1)): (
+        lambda mine: sent(r, k) == [] and len(mine) == 1 and (C(mine[0], "C_FLG", "B") & 0x0c, C(mine[0], "C_FL2", "B") & 0xf0,
+                                                             C(mine[0], "C_NXT", "<I"), C(mine[0], "C_SND", "<I")) == want
+        or fail("the slot of the IPv4 client: %s" % [m[:40].hex() for m in mine]))([b for b in slots(g, h) if b[:6] == me]))
+    bad += r.run()
+    for c in checks: c()
+    return bad
+test_ip6.need = "tcp6"
+
+# ---- dhcp.s ---------------------------------------------------------------------------------
+SH = 0x41200000                          # test/drv.s: x26, what the processors share
+DHS = ("MYIP", "DHA", "DHB", "DHT")      # the client's dwords there, and DHX behind them
+COOKIE = bytes([99, 130, 83, 99])
+def dh_ours(mac, st, kind, addr=None, server=None):
+    """The 342 bytes `dhsend` is to send in state st: DISCOVER (1) or REQUEST (3), from our
+    address if we have one; a REQUEST for an offered address names its server and it."""
+    my = struct.pack("<I", st["MYIP"])
+    ip = bytearray(b"\x45\0" + struct.pack(">H", 328) + bytes(4) + b"\x40\x11\0\0" + my + b"\xff" * 4)
+    ip[10:12] = struct.pack("<H", inet(ip))
+    opts = bytes([53, 1, kind]) + (bytes([54, 4]) + server + bytes([50, 4]) + addr if addr else b"") + b"\xff"
+    b = bytes([1, 1, 6, 0]) + st["DHX"] + my + bytes(12) + mac + bytes(10 + 192) + COOKIE + opts
+    return b"\xff" * 6 + mac + b"\x08\x00" + bytes(ip) + struct.pack(">HHHH", 68, 67, 308, 0) + b.ljust(300, b"\0")
+def dh_said(st, kind, addr, lease=3600, *, xid=None, opts=None, sport=67, dport=68, sum="right", cut=None,
+            to=b"\xff" * 4, sid=bytes([10, 0, 2, 2]), ver=0x45, frag=0, proto=17, total=None):
+    """A server's message (as k15's tools/dhcpd.py makes it): of `kind`, about `addr` (four
+    bytes), answering the question st asks. opts: the options, in place of the usual. sum:
+    "right", "none", "wrong". cut: the BOOTP message ends after so many bytes. total: what
+    the IP header says its length is, in place of what it is."""
+    if opts is None:
+        opts = bytes([53, 1, kind, 54, 4]) + sid + bytes([51, 4]) + struct.pack(">I", lease) \
+            + bytes([1, 4, 255, 255, 255, 0, 3, 4]) + sid + b"\xff"
+    b = bytes([2, 1, 6, 0]) + (xid or st["DHX"][:4]) + bytes(8) + addr + sid + bytes(4) + os.urandom(6) \
+        + bytes(10 + 192) + COOKIE + opts
+    b = b.ljust(300, b"\0") if cut is None else b[:cut]
+    u = struct.pack(">HHHH", sport, dport, 8 + len(b), 0) + b
+    if sum != "none":
+        c = inet(sid + to + struct.pack(">HH", 17, len(u)) + u) or 0xffff
+        u = u[:6] + struct.pack("<H", c ^ (sum == "wrong")) + u[8:]
+    h = struct.pack(">BBHHHBBH", ver, 0, 20 + len(u) if total is None else total, 0, frag, 64, proto, 0) + sid + to
+    return os.urandom(12) + b"\x08\x00" + h[:10] + struct.pack("<H", inet(h)) + h[12:] + u
+def dh_reads(fr, end):
+    """What `dhcp` takes of the options of the message in FR (fr: what is there, the message
+    and what lies behind it) that ends at `end`: {number: four bytes} (tools/dhcptest.py)."""
+    val, b, p = {51: b"\xff" * 4, 53: bytes(4), 54: bytes(4)}, fr[:end] + bytes(4), 282
+    while p + 2 <= end and b[p] != 255:
+        if b[p] == 0: p += 1; continue
+        t, p = b[p], p + 2
+        if p + b[p - 1] > end: break
+        if t in val: val[t] = b[p:p + 4]
+        p += b[p - 1]
+    return val
+def dh_model(st, fr, n, now):
+    """dhcp.asm's rules: what `tcp` is to make of the n bytes in FR (fr: all that lies there)
+    in state st, if the clock says `now`: (the state after, None or the (address, server) of
+    the REQUEST we send). UDP over IPv4 and whole, to whatever address; its checksum right
+    or left out; from port 67 to port 68; the number of our question; and we are asking."""
+    st, total = dict(st), be(fr, 16)
+    if fr[12:15] != b"\x08\x00\x45" or fr[20] & 0x3f or fr[21] or fr[23] != 17: return st, None
+    if total + 14 > n or total < 40: return st, None
+    end = 14 + total
+    if fr[40:42] != b"\0\0" and inet(fr[26:34] + struct.pack(">HH", 17, total - 20) + fr[34:end]): return st, None
+    if fr[34:38] != b"\0\x43\0\x44" or fr[46:50] != st["DHX"][:4] or not st["DHB"]: return st, None
+    fr = fr[:end] + bytes(4) + fr[end + 4:]
+    val = dh_reads(fr, end)
+    kind, y, lease = val[53][0], int.from_bytes(fr[58:62], "little"), be(val[51], 0, 4)
+    if kind == 6: y = lease = 0                  # no: no address, and anew in a second
+    elif not y: return st, None                  # (one that names no address says nothing)
+    elif kind == 2:                              # an offer: our first, and we have no address?
+        if st["MYIP"] or st["DHA"]: return st, None
+        st["DHA"] = y
+        return st, (fr[58:62], val[54])
+    elif kind != 5 or y != st["DHA"]: return st, None   # yes, to what we asked for
+    st.update(MYIP=y, DHB=0, DHT=u32(now + (min(lease, sym("DHMAX")) << 10) + 2048))
+    return st, None
+def dh_asks(st, now):
+    """dhask's: the state after (its DHX: what stands behind the question's number), and
+    which message goes out (None: it is not time)."""
+    st = dict(st)
+    if u32(now - st["DHT"]) >> 31: return st, None
+    st["DHB"] = min(st["DHB"] + 1, 7)
+    st.update(DHT=u32(now + (2048 << st["DHB"])), DHA=st["MYIP"], DHX=struct.pack("<I", 256 << st["DHB"]))
+    return st, 3 if st["MYIP"] else 1
+def dh_cases(came, state, rnd, A, A2, ip4):
+    """test_dhcp's frames: what a server says, right and wrong (`came` puts each in FR)."""
+    sid, lease = bytes([10, 0, 2, 2]), lambda n: bytes([51, 4]) + struct.pack(">I", n)
+    for kind in (2, 5, 6):                       # each rule, kept and broken: an offer; yes; no
+        new = lambda: state(DHA=ip4(A) if kind == 5 else 0, MYIP=ip4(A2) if kind == 6 else 0)
+        for name, k in (("right", {}), ("no checksum", dict(sum="none")), ("to the address", dict(to=A)),
+                        ("to another", dict(to=os.urandom(4))), ("DF set", dict(frag=0x4000)),
+                        ("wrong checksum", dict(sum="wrong")), ("another number", dict(xid=os.urandom(4))),
+                        ("from port 1067", dict(sport=1067)), ("to port 1068", dict(dport=1068)),
+                        ("from port 68 to 67", dict(sport=68, dport=67)), ("not UDP", dict(proto=6)),
+                        ("IP options", dict(ver=0x46)), ("a fragment", dict(frag=0x2000)),
+                        ("a later fragment", dict(frag=1)), ("longer than its frame", dict(total=329)),
+                        ("of 39 bytes", dict(total=39)), ("of no bytes", dict(total=0))):
+            st = new()
+            came("%d %s" % (kind, name), dh_said(st, kind, A, **k), st)
+        st = new(); st["DHB"] = 0
+        came("%d, not asking" % kind, dh_said(st, kind, A), st)
+        st = new()
+        came("%d, the frame cut short" % kind, dh_said(st, kind, A), st, n=341)
+        st = new()
+        came("%d, the number of the question before" % kind, dh_said(state(), kind, A), st)
+    for name, k in (("we have an address", dict(MYIP=ip4(A2))), ("we have asked for one", dict(DHA=ip4(A2))),
+                    ("we have asked for it", dict(DHA=ip4(A))), ("for the seventh time", dict(DHB=7))):
+        st = state(**k)                          # an offer: only the first, and only without an address
+        came("an offer, " + name, dh_said(st, 2, A), st)
+    for name, addr, k in (("to another address", A2, {}), ("to none", bytes(4), {}), ("to none, none asked for", bytes(4), dict(DHA=0)),
+                          ("when none was asked for", A, dict(DHA=0)), ("to keep ours", A, dict(MYIP=ip4(A))),
+                          ("to another than ours", A2, dict(MYIP=ip4(A)))):
+        st = state(**{"DHA": ip4(A), **k})       # yes: only to what we asked for
+        came("yes, " + name, dh_said(st, 5, addr), st)
+    for n in (0, 1, 2, 6, 3600, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, 1 << 24, 0x7fffffff, 0x80000000, 0xffffffff, None):
+        st = state(DHA=ip4(A), MYIP=rnd.choice([0, ip4(A)]))     # for how long (None: not said)
+        came("yes, for %s s" % n, dh_said(st, 5, A, opts=bytes([53, 1, 5]) + (lease(n) if n is not None else b"") + b"\xff"), st)
+    for name, addr, k in (("with an address", A2, dict(MYIP=ip4(A), DHA=ip4(A))), ("with none", bytes(4), dict(DHA=ip4(A))),
+                          ("with nothing asked for", A, {})):
+        st = state(**k)                          # no: whatever address it names
+        came("no, " + name, dh_said(st, 6, addr), st)
+    for kind in (0, 1, 3, 4, 7, 8, 133, 255):    # other messages say nothing
+        st = state(DHA=ip4(A))
+        came("message %d" % kind, dh_said(st, kind, A), st)
+    y, o = bytes([53, 1, 5]), bytes([54, 4]) + sid
+    for name, k in (("ends before its options", dict(cut=236)), ("ends with the cookie", dict(cut=240)),
+                    ("ends inside the first option", dict(cut=242)), ("ends with the first option", dict(cut=243)),
+                    ("ends inside the lease", dict(opts=y + lease(6)[:4], cut=247)),
+                    ("ends with an option's number", dict(opts=y + bytes([51]), cut=244)),
+                    ("ends with an option of no length", dict(opts=lease(6) + bytes([53, 0]), cut=248)),
+                    ("ends with an empty option", dict(opts=y + bytes([51, 0]), cut=245)),
+                    ("ends with padding", dict(opts=y + bytes(3), cut=246)),
+                    ("an option longer than the message", dict(opts=bytes([53, 200, 5]))),
+                    ("the lease longer than the message", dict(opts=y + bytes([51, 60, 0, 0, 0, 6]))),
+                    ("no kind of message", dict(opts=o + lease(3600) + b"\xff")),
+                    ("what is behind the end", dict(opts=bytes(20) + b"\xff" + y)),
+                    ("what is behind an end with a length", dict(opts=b"\xff\0" + y + lease(6) + b"\xff")),
+                    ("padding first", dict(opts=bytes(20) + y + lease(6) + b"\xff")),
+                    ("said twice", dict(opts=bytes([53, 1, 2]) + lease(9) + y + lease(6) + b"\xff")),
+                    ("a kind of two bytes", dict(opts=bytes([53, 2, 5, 9]) + lease(6) + b"\xff")),
+                    ("a lease of two bytes", dict(opts=y + bytes([51, 2, 0, 1, 255]))),
+                    ("options 50 and 55", dict(opts=bytes([50, 4]) + A2 + bytes([55, 4, 5, 5, 5, 5]) + y + b"\xff")),
+                    ("no end", dict(opts=y + lease(6), cut=249))):
+        st = state(DHA=ip4(A))                   # the options, as far as the message goes
+        came("yes, " + name, dh_said(st, 5, A, **k), st)
+    them, none = os.urandom(6), bytes(4)         # While we have no address, nothing is for us:
+    arp = b"\xff" * 6 + them + bytes([8, 6, 0, 1, 8, 0, 6, 4, 0, 1]) + them + sid + bytes(6) + none
+    for name, k in (("we have none", {}), ("we ask for one", dict(DHA=ip4(A)))):
+        came("ARP for 0.0.0.0, " + name, arp + bytes(18), state(**k), behind=b"")
+        for port in (443, 80):                   # (a SYN, its checksum right)
+            t = struct.pack(">HHIIBBHHH", 40000, port, 7, 0, 0x50, 2, 0x1000, 0, 0)
+            t = t[:16] + struct.pack("<H", inet(sid + none + struct.pack(">HH", 6, 20) + t)) + t[18:]
+            h = struct.pack(">BBHHHBBH", 0x45, 0, 40, 0, 0, 64, 6, 0) + sid + none
+            came("a SYN for 0.0.0.0:%d, %s" % (port, name), them + them + b"\x08\x00" + h + t + bytes(6), state(**k), behind=b"")
+    for i in range(400):                        # and answers damaged at random (tools/dhcptest.py)
+        st = state(DHA=rnd.choice([0, ip4(A), ip4(A2)]), MYIP=rnd.choice([0, 0, ip4(A)]), DHB=rnd.choice([0, 1, 1, 1, 7]))
+        f = bytearray(dh_said(st, rnd.choice([2, 2, 5, 5, 6, 0, 7]), rnd.choice([A, A, A2, bytes(4)]),
+                              rnd.choice([1, 2, 3, 1 << 30]), sum=rnd.choice(["none", "right"])))
+        how = rnd.randrange(7)
+        if how == 0:                             # bytes of the options changed
+            for _ in range(rnd.randrange(1, 6)): f[rnd.randrange(282, len(f))] = rnd.randrange(256)
+        elif how == 1: f[283 + rnd.choice([0, 3, 9, 15])] = rnd.randrange(256)   # an option's length
+        elif how == 2: del f[rnd.randrange(42, len(f)):]                         # cut short
+        elif how == 3: f[285:] = bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 80)))
+        elif how == 4:                           # an option at the very end, or half of one
+            del f[rnd.randrange(285, 300):]
+            f += bytes([rnd.choice([51, 53, 54, 255, 0, 7])] + [rnd.randrange(256) for _ in range(rnd.randrange(0, 5))])
+        elif how == 5: f[rnd.randrange(12, len(f))] ^= 1 << rnd.randrange(8)     # a bit, anywhere
+        if how in (2, 3, 4):                     # (the lengths in the headers as they are now)
+            struct.pack_into(">H", f, 16, len(f) - 14)
+            struct.pack_into(">H", f, 38, max(len(f) - 34, 0))
+        if how < 5 and len(f) >= 42: f[40:42] = b"\0\0"                         # (no checksum: it counts as it is)
+        came("damaged %d (%d)" % (i, how), bytes(f), st)
+
+def test_dhcp():
+    """`dhask`, `dhsend`, `dhcp` (an image without an address of its own) against dhcp.asm's
+    rules (`dh_asks`, `dh_model`): when a question is due and what it says on the wire, byte
+    for byte; each rule an answer has to keep, kept and broken; offers, yes and no, and what
+    they leave in MYIP, DHA, DHB, DHT; options cut short, too long, behind the end; and
+    while there is no address, no answer to ARP or TCP for 0.0.0.0. Through `tcp`, as a
+    frame comes."""
+    r, mac, FR, cases, rnd = Run(), os.urandom(6), bss("FR_OFF"), [], random.Random(os.urandom(8))
+    table_setup(r)                               # (CNTDIV: `clock`)
+    poke(r, bss("MAC"), mac + b"\xa5\x5a")
+    A, A2, ip4 = bytes([10, 0, 2, 77]), bytes([10, 0, 2, 99]), lambda b: int.from_bytes(b, "little")
+    def state(**k):                              # asking for any address, for the first time
+        st = dict(MYIP=0, DHA=0, DHB=1, DHT=rnd.getrandbits(32), DHX=os.urandom(8))
+        st.update(k)
+        return st
+    def go(what, name, st, fn, *more):           # the call, and what it left
+        poke(r, SH + sym("MYIP"), struct.pack("<4I", *(st[k] for k in DHS)) + st["DHX"])
+        _, j, k = sends(r, fn, n=2)
+        cases.append((what, name, st, more, j, k, r.call("tnop", dump=(SH + sym("MYIP"), 24), name="state"),
+                      r.call("tnop", dump=(bss("TNOW"), 4), name="TNOW")))
+    def ask(name, now, **k):
+        st = state(**k)
+        poke(r, bss("TNOW"), struct.pack("<I", now))
+        go("ask", name, st, "dhask", now)
+    def came(name, f, st=None, n=None, behind=None, **k):
+        st = st or state(**k)                    # (behind the frame: what FR may have of another)
+        fr = f + (bytes([rnd.choice([0, 53, 51, 54, 255, 1, 5])]) + os.urandom(99) if behind is None else behind)
+        poke(r, FR, fr)
+        poke(r, bss("RXLEN"), struct.pack("<I", len(f) if n is None else n))
+        go("came", name, st, "tcp", fr, len(f) if n is None else n)
+    for tries in range(8):                       # dhask: due, or not; with an address, or none
+        for late in (0, 1, 0x7fffffff, 0x80000000, 0xffffffff, rnd.getrandbits(32)):
+            t = rnd.getrandbits(32)
+            ask("dhask %d, %x late" % (tries, late), t, DHB=tries, DHT=u32(t - late), DHA=ip4(os.urandom(4)),
+                MYIP=ip4(A) if rnd.random() < .5 else 0)
+    dh_cases(came, state, rnd, A, A2, ip4)
+    bad, xids = r.run(cpu="max"), set()
+    for what, name, st, more, j, k, si, ti in cases:
+        got = dict(zip(DHS, struct.unpack("<4I", r.res[si][2][:16])), DHX=r.res[si][2][16:])
+        if what == "ask":
+            want, kind = dh_asks(st, *more)
+            if kind: want["DHX"] = got["DHX"][:4] + want["DHX"]; xids.add(got["DHX"][:4])
+            else: want["DHX"] = st["DHX"]
+            msg = [dh_ours(mac, want, kind)] if kind else []
+        else:
+            want, req = dh_model(st, *more, struct.unpack("<I", r.res[ti][2])[0])
+            msg = [dh_ours(mac, want, 3, *req)] if req else []
+        fs = sent(r, k)
+        ok = got == want and [f for f, _ in fs] == msg and kept(r, j)
+        ok = ok and all(rest == bytes(2) + b"\xee" * (len(rest) - 2) for _, rest in fs)
+        if not ok:
+            bad += 1
+            if bad < 6: print("FAIL %s:\n  left %s\n  want %s\n  sent %s\n  want %s" % (
+                name, got, want, [f.hex() for f, _ in fs], [f.hex() for f in msg]))
+    asked = sum(1 for c in cases if c[0] == "ask" and dh_asks(c[2], *c[3])[1])
+    if len(xids) != asked or asked < 20: bad += 1; print("FAIL dhask: %d questions, %d numbers" % (asked, len(xids)))
+    at = SYM["ecout"][0] + 12 - SYM["_start"][0]                 # (where `dhask` goes when it is not yet time)
+    if open(build + "/kernel8.img", "rb").read()[at:at + 4] != bytes.fromhex("c0035fd6"):
+        bad += 1; print("FAIL dhask: `ecout` + 12 is not a `ret`")
+    return bad
+test_dhcp.need = "dhcp"
+
+# --- More than one processor: the rings, whose frame is whose, the lock, a slot that changes hands ---
+SHR = 0x41200000                         # test/drv.s: x26, what the processors share
+def shr(n): return SHR + sym(n)
+
+def test_ring():
+    """`drain` (virtio.s) with `rput`, `ringn`, `ringd`, `bdrain` (poll.s), on a receive queue
+    that is only memory: every frame the card has goes to the ring of the processor that the
+    last word of `prf` names among NCPUM + 1 (with one processor: its own, and nothing is
+    hashed), in order, its length in front of it, its buffer back to the card; one that is
+    too long goes nowhere, nor does one whose ring is full. Each processor then finds its
+    own in its ring, in place, one after the other (FR is its frame again when `poll` says
+    so, where there is none: the tests' `tring` does the same).
+    `bdrain` is `drain` on the first processor and nothing on another, and keeps x0-x15, x18
+    and x29 (with a frame to move, too).
+    Whose frame it is, where the image has more than TCP over IPv4: UDP over IPv4 is the first
+    processor's whatever its hash, in an image that asks for its address (`dhcp`); a frame of
+    IPv6 goes by `prf6`, in an image that has an address for it, and that is the hash `find`
+    leaves in HKO when the frame's processor takes it through `tcp` where it lies (`tcp6`)."""
+    import socket
+    r, bad, checks = Run(), 0, []
+    def fail(what):
+        nonlocal bad
+        bad += 1; print("FAIL ring:", what)
+    has6, hasdh = "tcp6" in SYM, "dhcp" in SYM
+    table_setup(r, lo=0x45000000)        # (for `tcp`: before what follows, which `tables` would undo)
+    ours6 = socket.inet_pton(socket.AF_INET6, open(build + "/ip6").read().strip()) if has6 else os.urandom(16)
+    poke(r, bss("MAC"), os.urandom(6))
+    rq, RB, n, N = 0x44000000, 0x44200000, 4, 256
+    rstep = 4 * n * 64 + (n + 1) * 2048
+    hks = os.urandom(176)
+    poke(r, bss("HKS"), hks)
+    poke(r, bss("VRX"), struct.pack("<QI", rq, 2**32 - N))
+    poke(r, bss("HSMASK"), struct.pack("<I", n - 1))
+    poke(r, bss("RSTEP"), struct.pack("<I", rstep))
+    poke(r, bss("MYRING"), struct.pack("<Q", RB))
+    poke(r, rq, struct.pack("<HH", 1, 0))                       # the used ring: NO_NOTIFY, nothing yet
+    poke(r, rq + sym("Q_AVAIL") + 2, struct.pack("<H", N))      # all N buffers are the card's
+    came, back, put, took = 0, 0, [0] * 4, [0] * 4              # frames the card had, buffers it has again; in each ring, out of it
+    pend, waits = [], [[] for _ in range(4)]                    # frames the card has (and where); frames in each ring
+    seen = set()
+    ring = lambda p: RB + p * rstep
+    class Fr(bytes): pass
+    def frame(n, kind="tcp"):            # of n bytes; what lies behind it in its buffer is read too (`prf`)
+        f = bytearray(tcp_frame(os.urandom(4), random.getrandbits(16), n=max(n, 64)))
+        if kind == "udp": f[23] = 17
+        if kind == "syn6":               # a SYN over IPv6 for our address, as it comes
+            src = os.urandom(16)
+            f = frame6(src, ours6, 6, tcp6_body(src, ours6, random.getrandbits(16) | 1024, 443, random.getrandbits(32), 0, 2,
+                                                0xffff, bytes([2, 4, 5, 160])))
+            n = len(f)
+        f = Fr(f)
+        f.n, f.kind = n, kind
+        return f
+    def whose(f, ncpum):                 # the processor a frame is for (`rput`)
+        if hasdh and f[12:14] == b"\x08\x00" and f[23] == 17: return 0
+        h = prf6_model(hks, f[22:38], f[54:58]) if has6 and f[12] & 0x80 else prf_model(hks, f)
+        f.h = h
+        return struct.unpack("<I", h[12:16])[0] & ncpum
+    def arrive(frames, ncpum, how="drain", first=True):
+        """The card has these frames, each in a buffer of its choice; then `drain` (or `bdrain`;
+        first: on the first processor)."""
+        nonlocal came, back
+        ids = random.sample([i for i in range(N) if i not in [q for q, _ in pend]], len(frames))
+        for j, (i, f) in enumerate(zip(ids, frames)):
+            poke(r, rq + sym("Q_BUF") + 2048 * i, f)
+            poke(r, rq + 4 + 8 * ((came + j) % N), struct.pack("<II", i | random.getrandbits(8) << 8, f.n + 12))
+            pend.append((i, f))
+        came += len(frames)
+        poke(r, rq + 2, struct.pack("<H", came & 0xffff))
+        poke(r, shr("NCPUM"), struct.pack("<II", ncpum, ncpum + 1))             # (and NCPUA)
+        i, j = regs(r, how)
+        checks.append(lambda: kept(r, j) or fail(how + " changed one of x19-x22"))
+        if first:
+            if back % N + len(pend) <= N:
+                r.call("tnop", dump=(rq + sym("Q_AVAIL") + 4 + 2 * (back % N), 2 * len(pend)),
+                       want=b"".join(struct.pack("<H", i) for i, _ in pend), name="which buffers are the card's again")
+            for _, f in pend:
+                if f.n > 1514: continue
+                p = whose(f, ncpum)
+                if f.kind == "udp" and struct.unpack("<I", prf_model(hks, f)[12:16])[0] & ncpum: seen.add("udp")
+                if put[p] - took[p] >= n: continue               # full: lost
+                at = ring(p) + (put[p] % n + 1) * 2048
+                r.call("tnop", dump=(at, 4), want=struct.pack("<I", f.n), name="length in ring %d" % p)
+                r.call("tnop", dump=(at + 16, f.n), want=f[:f.n], name="frame in ring %d" % p)
+                waits[p].append((at + 16, f.n, f))
+                put[p] += 1
+            back += len(pend)
+            pend.clear()
+        r.call("tnop", dump=(rq + sym("Q_AVAIL") + 2, 2), want=struct.pack("<H", N + back & 0xffff), name="buffers back")
+        for p in range(4):
+            r.call("tnop", dump=(ring(p), 4), want=struct.pack("<I", put[p]), name="frames put into ring %d" % p)
+        return j
+    def take(p, k):
+        """Processor p takes k frames out of its ring (or finds none)."""
+        poke(r, bss("MYRING"), struct.pack("<Q", ring(p)))
+        for _ in range(k):
+            at, ln, _ = waits[p].pop(0) if waits[p] else (0, None, None)
+            i = r.call("tring", dump=((at or ring(p) + 16) - 16, 4), want=None if ln is None else struct.pack("<I", ln), name="its length")
+            j = r.call("tx25")
+            checks.append(lambda i=i, j=j, at=at, p=p: (r.res[i][0] == at and r.res[j][0] == bss("FR_OFF"))
+                          or fail("processor %d: frame at %#x, not %#x; x25 %#x after" % (p, r.res[i][0], at, r.res[j][0])))
+            took[p] += at != 0
+        r.call("tnop", dump=(ring(p) + 64, 4), want=struct.pack("<I", took[p]), name="frames taken out of ring %d" % p)
+        poke(r, bss("MYRING"), struct.pack("<Q", RB))
+    def serve(p, ncpum):
+        """Processor p takes its next frame, a SYN over IPv6, through `tcp` where it lies: one
+        SYN-ACK, and in HKO the hash that sent the frame to p."""
+        poke(r, bss("MYRING"), struct.pack("<Q", ring(p)))
+        at, ln, f = waits[p].pop(0)
+        i, j, k = sends(r, "trtcp")
+        g = r.call("tnop", dump=(bss("HKO"), 16), name="HKO")
+        def look():
+            h, x0, out = r.res[g][2], reg(r, j)[0], sent(r, k)
+            ok = x0 == at and kept(r, j) and len(out) == 1 and h == f.h and struct.unpack("<I", h[12:16])[0] & ncpum == p
+            ok or fail("a SYN over IPv6 in ring %d of %d: taken at %#x (%#x), %d frames sent, HKO %s (%s)"
+                       % (p, ncpum + 1, x0, at, len(out), h.hex(), f.h.hex()))
+        checks.append(look)
+        took[p] += 1
+        seen.add(("syn6", ncpum, p))
+        r.call("tnop", dump=(ring(p) + 64, 4), want=struct.pack("<I", took[p]), name="frames taken out of ring %d" % p)
+        poke(r, bss("MYRING"), struct.pack("<Q", RB))
+    sizes = (60, 61, 590, 1514, 1515, 14, 2000, 1513, 64)
+    arrive([frame(60), frame(1514), frame(1515), frame(61)], 0)             # one processor: 3 of 4 fit
+    arrive([frame(100), frame(101)], 0)                                    # the second finds the ring full
+    take(0, 2); arrive([frame(102), frame(1000), frame(103)], 0); take(0, 5)   # round the ring; then none
+    for ncpum in (1, 3, 3, 1, 0, 3) * 3:
+        arrive([frame(random.choice(sizes)) for _ in range(random.randint(1, 9))], ncpum)
+        for p in random.sample(range(4), 4): take(p, random.randint(0, 5))
+    for p in range(4): take(p, 5)
+    for ncpum in (1, 3, 1, 3, 3, 1):                                       # UDP over IPv4, and IPv6
+        arrive([frame(random.choice((60, 342, 590)), "udp") for _ in range(2)] + [frame(0, "syn6") for _ in range(3)], ncpum)
+        for p in range(4):
+            while waits[p]:
+                if has6 and waits[p][0][2].kind == "syn6": serve(p, ncpum)
+                else: take(p, 1)
+    poke(r, bss("CPUN"), struct.pack("<I", 2))                             # `bdrain` on another processor:
+    arrive([frame(200), frame(201)], 3, "bdrain", first=False)             # nothing moves;
+    poke(r, bss("CPUN"), struct.pack("<I", 0))
+    arrive([frame(202)], 3, "bdrain")                                      # on the first: all three
+    for k in range(4):                                                     # and what it keeps, with frames to move
+        j = arrive([frame(random.choice(sizes)) for _ in range(k)], 3, "tbd")
+        checks.append(lambda j=j, k=k: reg(r, j)[0] == 0 or fail("bdrain, %d frames: changed %d of x0-x15, x18, x29" % (k, reg(r, j)[0])))
+    bad += r.run()
+    for c in checks: c()
+    if not all(put) or sum(put) == came: fail("the test's own: rings unused %s, or nothing lost (%d of %d)" % (put, sum(put), came))
+    if hasdh and "udp" not in seen: fail("the test's own: no UDP frame whose hash names another processor")
+    if has6 and len([1 for x in seen if x[:2] == ("syn6", 3)]) < 2: fail("the test's own: IPv6 for one processor only %s" % seen)
+    return bad
+
+def test_cpus():
+    """What a processor has to itself by its number (CPUN) among the NCPUA = NCPUM + 1 that take
+    frames: `hsnew` gives it the handshake buffers of its number, every NCPUAth, HSNEXT moving
+    on by as many from CPUN (`apgo`); `ooent` (and with it `oohold`) puts a client's early
+    segment where the hash's last word says, whose low bits are the processor its frames go
+    to (`rput`, test_ring); `tidle` looks only at the places of SYNs of late that are its
+    number's: THAND moves on by NCPUA from CPUN too, eight places a turn."""
+    r, bad, checks = Run(), 0, []
+    def fail(what):
+        nonlocal bad
+        bad += 1; print("FAIL cpus:", what)
+    HS, C_HS, nb, area = sym("HS_SHIFT"), sym("C_HS"), 16, 0x46000000
+    can = [0xa0a0, 0xa1a1, 0xa2a2, 0xa3a3, 0xa4a4]
+    poke(r, bss("HSMASK"), struct.pack("<I", nb - 1))
+    for ncpum, cpun in ((3, 2), (1, 1), (3, 0), (0, 0), (3, 3)):
+        hs, sl, nxt, n = area, area + (nb << HS), cpun, nb // (ncpum + 1)
+        area += (nb << HS) + 0x10000
+        poke(r, bss("HSP"), struct.pack("<Q", hs))
+        poke(r, bss("HSNEXT"), struct.pack("<I", nxt))
+        poke(r, bss("CPUN"), struct.pack("<I", cpun))
+        poke(r, shr("NCPUM"), struct.pack("<II", ncpum, ncpum + 1))         # (and NCPUA)
+        owner, got = {}, []
+        for k in range(n + 3):           # as many slots as it has buffers, each with an address; then three more
+            slot = sl + 128 * k
+            poke(r, slot, struct.pack("<I", 0x0a000001 + k))
+            if k == n + 1: poke(r, owner[cpun + ncpum + 1] + C_HS, bytes(2))   # (its second buffer's owner let go of it)
+            for _ in range(16):
+                b, nxt = nxt % nb, u32(nxt + ncpum + 1)
+                if b not in owner or (k == n + 1 and b == cpun + ncpum + 1): break
+            owner[b] = slot
+            got.append(b)
+            i, j = regs(r, "hsnew", *can, s={24: slot})
+            r.call("tnop", dump=(hs + (b << HS), 16), want=struct.pack("<QQ", slot, 0), name="hsnew %d of %d: buffer %d" % (cpun, ncpum + 1, b))
+            r.call("tnop", dump=(slot + C_HS, 2), want=struct.pack("<H", b + 1), name="hsnew: C_HS")
+            r.call("tnop", dump=(bss("HSNEXT"), 4), want=struct.pack("<I", nxt), name="hsnew: HSNEXT")
+            checks.append(lambda j=j, at=hs + (b << HS), t=(cpun, ncpum, k): (
+                reg(r, j)[19] == at and [reg(r, j)[x] for x in range(5)] == can
+                and all(reg(r, j)[x] == KEEP[x] for x in (20, 21, 22)) or fail("hsnew %d of %d, slot %d" % t)))
+        if any(b & ncpum != cpun for b in got) or len(set(got[:n])) != n: fail("the test's own: buffers %s" % got)
+        for b in range(nb):              # (and nobody else's buffer has been touched)
+            if b & ncpum != cpun: r.call("tnop", dump=(hs + (b << HS), 16), want=bytes(16), name="another's buffer %d" % b)
+    poke(r, bss("CPUN"), bytes(4))
+    oo, hks = area, os.urandom(176)      # ooent: the place, and whose processor's it is
+    poke(r, bss("OOBASE"), struct.pack("<Q", oo))
+    for i in range(24):
+        ncpum = (0, 1, 3)[i % 3]
+        h = prf_model(hks, tcp_frame(os.urandom(4), random.getrandbits(16)))
+        w = struct.unpack("<I", h[12:16])[0]
+        poke(r, bss("HKO"), h)
+        _, j = regs(r, "ooent", *can)
+        checks.append(lambda j=j, w=w, ncpum=ncpum: (
+            reg(r, j)[3] == oo + ((w & nb - 1) << 11) and (reg(r, j)[3] - oo >> 11) & ncpum == w & ncpum
+            or fail("ooent: place %#x for the word %#x" % (reg(r, j)[3] - oo, w))))
+    tmf, tmt, places, old = area + 0x100000, area + 0x110000, 32, 0xc0000000   # tidle: the hand
+    poke(r, bss("TMF"), struct.pack("<QQ", tmf, tmt))
+    poke(r, bss("CNTDIV"), struct.pack("<Q", 1 << 62))          # (the time is 0, and stays so)
+    for ncpum, cpun, hand in ((3, 2, 6), (1, 1, 31), (0, 0, 7), (3, 0, 0xfffffffc), (3, 3, 4 * places + 3)):
+        poke(r, bss("THAND"), struct.pack("<II", hand, places - 1))
+        poke(r, bss("CPUN"), struct.pack("<I", cpun))
+        poke(r, shr("NCPUM"), struct.pack("<II", ncpum, ncpum + 1))
+        t = [old] * places               # a SYN in every place, all of them long due
+        poke(r, tmt, struct.pack("<%dI" % places, *t))
+        for step in range(places // (ncpum + 1) + 2):
+            for look in range(8):        # (eight of its places, or up to one that has a SYN)
+                at, hand = hand % places, u32(hand + ncpum + 1)
+                if t[at]: break
+            if t[at]: t[at] = 0          # (the one that is answered again; its frame is nobody's: all zeros)
+            poke(r, bss("TLAST"), struct.pack("<I", 1))
+            r.call("tidle")
+            r.call("tnop", dump=(tmt, 4 * places), want=struct.pack("<%dI" % places, *t), name="tidle %d of %d, step %d: TMT" % (cpun, ncpum + 1, step))
+            r.call("tnop", dump=(bss("THAND"), 4), want=struct.pack("<I", hand), name="tidle %d of %d, step %d: THAND" % (cpun, ncpum + 1, step))
+        if [i for i in range(places) if not t[i]] != [i for i in range(places) if i & ncpum == cpun]: fail("the test's own: places %s" % t)
+    poke(r, bss("CPUN"), bytes(4))
+    poke(r, shr("NCPUM"), struct.pack("<II", 0, 1))
+    bad += r.run()
+    for c in checks: c()
+    return bad
+
+def test_pair():
+    """Two processors at once (QEMU -smp 2, each a thread of its own; test/drv.s: `tlock`,
+    `trace`). The lock: both queue frames through `txbuf` and `txgo`, and what the one that
+    has the queue does there, slowly, the other never does meanwhile: no frame's place given
+    twice, none lost. A slot that changes hands: its owner's processor says "in use" and looks
+    (`hold`) while another makes a new connection there (`tcp`: `find`, and the claim in
+    `.Lmake`), thousands of times, each a little earlier or later than the other: every time
+    the slot is the one's or the other's, and `hold` says which; and each of them wins often."""
+    bad = 0
+    def fail(what):
+        nonlocal bad
+        bad += 1; print("FAIL pair:", what)
+    def shared(r, rounds, **f):          # the block the two share (drv.s); its fields by their offsets
+        z = r.space(96)
+        b = bytearray(96)
+        for k, v in dict({"16": r.space(2048), "24": r.space(0x4000) + 0x4000, "40": rounds}, **f).items():
+            struct.pack_into("<Q", b, int(k), v)
+        poke(r, z, bytes(b))
+        return z
+    two = dict(cpu="max", qemu=["-smp", "2"], timeout=120)
+    # the lock
+    r, tq, rounds = Run(), 0x44100000, 30000
+    poke(r, TXV, bytes(8))               # (the card's own `txbuf` and `txgo`)
+    poke(r, tq, struct.pack("<HH", 1, 0))                       # the used ring: NO_NOTIFY
+    poke(r, bss("VTX"), struct.pack("<QIIQ", tq, 2**32 - 256, 0, tq + sym("Q_BUF")))
+    z = shared(r, rounds, **{"32": sym("tlw")})
+    i = r.call("tlock", z, dump=(z + 80, 8), want=struct.pack("<Q", 2 * rounds), name="frames counted under the lock")
+    r.call("tnop", dump=(tq + sym("Q_AVAIL") + 2, 2), want=struct.pack("<H", 2 * rounds & 0xffff), name="frames queued")
+    r.call("tnop", dump=(shr("TXLOCK"), 4), want=bytes(4), name="TXLOCK at the end")
+    bad += r.run(**two)
+    if r.res[i][0]: fail("two had the transmit queue at once (a frame's place was %#x)" % r.res[i][0])
+    # a slot that changes hands
+    env, r, rounds = table_env(), Run(), 20000
+    table_setup(r)
+    hks, PS, idle = os.urandom(176), sym("PSLOT"), sym("IDLE")
+    poke(r, bss("HKS"), hks)
+    poke(r, bss("PT", 8), struct.pack("<Q", 1))                 # one bucket for port 80: all 16 slots of it in use,
+    for k in range(16): poke(r, env["PT"] + k * PS, os.urandom(3) + b"\x01" + os.urandom(3) + b"\0")
+    x = tcp_frame(bytes([10, 0, 2, 40]), 4000, 80)              # and one of them, X's, long quiet
+    slot, was = env["PT"] + 11 * PS, x[26:30] + x[34:36] + bytes([0, -(idle + 3) & 255])
+    poke(r, bss("FR_OFF"), x)
+    # Y: the first packet after our SYN-ACK (the cookie: `ckx`), with nothing in it
+    ip, port, seq = bytes([10, 0, 2, 41]), 5000, random.getrandbits(32)
+    y = bytearray(tcp_frame(ip, port, 80, n=128))
+    w = struct.unpack("<I", prf_model(hks, bytes(y))[8:12])[0]
+    ack = u32((((seq - 1 << 14) ^ w) & 0xffffffc0 | 1) + 1)
+    y[12:26] = b"\x08\x00\x45\x00" + struct.pack(">H", 40) + bytes(4) + b"\x40\x06" + bytes(2)
+    y[38:46] = struct.pack(">II", seq, ack)
+    y[50:54] = bytes(4)
+    y[50:52] = struct.pack("<H", inet(bytes(y[26:34]) + b"\0\x06" + struct.pack(">H", 20) + bytes(y[34:54])))
+    fr2 = r.space(16 + 2048) + 16        # the second one's FR, and in front of it its frame's length (RXLEN)
+    poke(r, fr2 - 16, struct.pack("<I", 60))
+    poke(r, bss("NOW"), bytes(1))
+    yb, sink = r.data(bytes(y)), r.space(4096)
+    z = shared(r, rounds, **{"16": fr2, "48": slot, "56": int.from_bytes(was, "little"), "64": yb, "72": sink})
+    i = r.call("trace", z, dump=(z + 80, 8))
+    j = r.call("tnop", dump=(slot, 24))
+    bad += r.run(**two)
+    taker, owner = struct.unpack("<II", r.res[i][2])
+    print("     (pair: of %d rounds the taker got the slot in %d, its owner kept it in %d)" % (rounds, taker, owner))
+    if r.res[i][0]: fail("%d times `hold` and the slot did not agree on whose it is" % r.res[i][0])
+    if taker + owner != rounds or min(taker, owner) < rounds // 100: fail("the test's own: one of the two hardly ever won")
+    return bad
+
 if __name__ == "__main__":
     which = sys.argv[2:] or [n[5:] for n in list(globals()) if n.startswith("test_")]
     fail = 0
     for n in which:
+        need = getattr(globals()["test_" + n], "need", None)     # (test_x.need = "routine": only
+        if need and need not in SYM:                             # in an image that has it)
+            print("--   %s (not in this image)" % n)
+            continue
         bad = globals()["test_" + n]()
         print("%s %s" % ("FAIL" if bad else "ok  ", n))
         fail += bad

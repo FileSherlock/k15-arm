@@ -26,14 +26,16 @@ LOGA, GATH = ARENA + 0x10000, ARENA + 0x40000
 NAMES = """P_ADV P_IP P_PORTS P_SEQ P_ACK P_FL P_WIN P_MORE P_EV E_ACK E_RTO E_DUP E_SENT RXLEN NOW TMT TMMASK
 TNOW TXM TXEND TXLIM SEGP HKO MAC HINT PSLOT OURIP P80_LEN CHMAX OB OBMAX FR_OFF HS_FLEN HS_CH HS_FL OO_TAG
 OO_SEQ OO_LEN OO_FIN OO_DATA C_IP C_PORT C_FLG C_AGE C_NXT C_SND C_ACK C_ST C_SR C_RS C_HS C_LEN C_FL2 C_CW
-C_KIV C_T0 C_RTO F_CLOSED F_DEFER F_SYN F_DUP F_DUP3 F_FIN F_ARMED F_CA TSLOT""".split()
+C_KIV C_T0 C_RTO F_CLOSED F_DEFER F_SYN F_DUP F_DUP3 F_FIN F_ARMED F_CA TSLOT CLAIMQ""".split()
 
 class Env:
     """Equates and addresses of the build under test (U: unit.py's module)."""
     def __init__(e, U):
         e.U = U
-        for n in NAMES: setattr(e, n, U.sym(n))
+        for n in NAMES:                  # (an image without an address of its own: test/drv.s
+            setattr(e, n, 0x0f02000a if n == "OURIP" and n not in U.SYM else U.sym(n))   # gives it MYIP)
         e.BSS, e.FRA, e.OBA, e.SYNOPT = U.BSS, U.BSS + e.FR_OFF, U.BSS + e.OB, U.ro("SYNOPT")
+        e.DHCP = "dhcp" in U.SYM         # (and then UDP goes to `dhcp`, which is the image's own here)
         e.TMKA = U.IN + 0xff000
 
 def be16(b, o): return b[o] << 8 | b[o + 1]
@@ -147,8 +149,9 @@ class Model:
         s.txgo = 42
     def L_ip(s):
         e = s.e
-        if s.F(12, 2) != 0x0008 or s.F(14) != 0x45 or s.F(20, 2) & 0xFF3F or s.F(23) != 6: return
-        if s.F(30, 4) != e.OURIP: return
+        udp = e.DHCP and s.F(23) == 17   # (UDP, to whatever address: it may be a DHCP server's)
+        if s.F(12, 2) != 0x0008 or s.F(14) != 0x45 or s.F(20, 2) & 0xFF3F or s.F(23) != 6 and not udp: return
+        if s.F(30, 4) != e.OURIP and not udp: return
         s.ecx = be16(s.fr, 16)
         if s.ecx + 14 > s.V(e.RXLEN) or s.ecx < 40: return
         s.ecx -= 20
@@ -156,7 +159,7 @@ class Model:
         s.fr[24:26] = struct.pack(">H", s.ecx)
         v = s.pick("csum", 0)            # (tcp.asm puts a zero behind an odd length first: seg.s's `csum` needs none,
         s.call("csum", dict(x1=e.FRA + 22, x2=s.ecx + 12), mask=4, x4=v)  # and gives 16 bits, no more)
-        if v: return
+        if v or udp: return              # (`dhcp`: we are not asking, DHB = 0, so it is no answer)
         return "sums"
     def L_sums(s):
         e = s.e
@@ -226,6 +229,10 @@ class Model:
     def L_make(s):
         e = s.e
         if not s.ebp: return "rst"
+        if s.sc[e.CLAIMQ:e.CLAIMQ + 8] != s.slot[0:8]: return   # (no longer as `find` saw it: another processor's)
+        return "mk1"
+    def L_mk1(s):
+        e = s.e
         s.slot[0:8] = s.fr[e.P_IP:e.P_IP + 4] + s.fr[e.P_PORTS:e.P_PORTS + 2] + bytes([0, s.sc[e.NOW]])
         s.wr(s.V(e.TMT, 8) + 4 * (s.V(e.HKO + 12) & s.V(e.TMMASK)), 4, 0)
         end = e.PSLOT if s.p80() else e.C_KIV
@@ -268,7 +275,7 @@ class Model:
             s.fr[e.P_MORE] = s.fr[e.P_MORE] + 1 & 255
         return "ak1"
     def L_odd(s):
-        if s.slot[s.e.C_FLG] & s.e.F_SYN and s.c_ckx(): return "make"
+        if s.slot[s.e.C_FLG] & s.e.F_SYN and s.c_ckx(): return "mk1"    # (its own slot, as it is)
         if s.edi == 0: return "ak"
         return "bare"
     def L_bare(s):                       # (tcp.asm: `ackno`, then `tcp_seg`; tcp.s: `tcp_send` of nothing, the same)
@@ -741,6 +748,7 @@ def case(e, R):
     put(mem["oo"], e.OO_LEN, 4, R.choice((0, 1, 3, 40, 200)))
     mem["oo"][e.OO_FIN] = R.choice((0, 0, 1))
     mem["oo"][e.OO_DATA:] = (records(R, 240, st) if tls else lines(R, 240))
+    if R.random() < .85: sc[e.CLAIMQ:e.CLAIMQ + 8] = sl[0:8]    # (the slot as `find` saw it; or it has changed since)
     return entry, x2, mem, plan
 
 ENTRY = {"tcp": "tcp", "tcp_tx": "tx", "tcp_reset": "reset", "tcp_sums": "sums"}

@@ -6,10 +6,11 @@
 # another terminal: python3 tools/smoke.py
 #
 # On a Raspberry Pi 4: `make IP=<its address> NAME=<the name or address clients ask for>`
-# makes build/kernel8.img (the image answers on the address it is built with: IP). An SD
-# card with a FAT32 partition takes the firmware's files (start4.elf, fixup4.dat and
-# bcm2711-rpi-4-b.dtb, from boot/ of github.com/raspberrypi/firmware), build/kernel8.img
-# next to them, and a config.txt that says:
+# makes build/kernel8.img (the image answers on the address it is built with, IP; without
+# one, on the address a DHCP server gives it). An SD card with a FAT32 partition takes
+# the firmware's files (start4.elf, fixup4.dat and bcm2711-rpi-4-b.dtb, from boot/ of
+# github.com/raspberrypi/firmware), build/kernel8.img next to them, and a config.txt that
+# says:
 #     arm_64bit=1
 #     kernel=kernel8.img
 #     enable_uart=1

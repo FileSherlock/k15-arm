@@ -1,4 +1,4 @@
-// genet.s: `nicinit`, `nicrx`, `txbuf`, `txgo`, `txkick` — the Raspberry Pi 4's Ethernet: the
+// genet.s: `nicinit`, `drain`, `txbuf`, `txgo`, `txkick` — the Raspberry Pi 4's Ethernet: the
 // BCM2711's GENET v5 with a BCM54213PE on its MDIO bus (address 1), polled: no interrupts.
 // After U-Boot's drivers/net/bcmgenet.c (the order of things, ring 16, the indices) and
 // Linux's bcmgenet.h and broadcom.c (the names). NOT RUN ANYWHERE YET: QEMU has no GENET.
@@ -6,7 +6,8 @@
 // The 2 MiB block boot gives us (not cached: the card reads and writes it behind our back):
 // 256 receive buffers of 2 KiB, then 256 transmit buffers of 2 KiB. Descriptor i of a ring
 // is buffer i for good. What says how far we are is the card's own registers: no state
-// here (the block is x28 + 2 MiB, as start.s lays memory out: `txbuf` finds it from x28).
+// here (the block is behind the processors' BSS, as start.s lays memory out: `txbuf` finds
+// it from x26).
 
 .equ GENET_HI,          GENET >> 16     // (GENET = 0xfd580000)
 .equ SYS_PORT_CTRL,     0x0004          // PORT_MODE_EXT_GPHY = 3
@@ -42,7 +43,7 @@
 .equ DMA_SCB_BURST_SIZE, RING16 + 0x4c
 .equ MBOX_HI,           MBOX >> 16      // (MBOX = 0xfe00b880: read 0x00, status 0x18, write 0x20)
 
-// nicinit: the card made ready, x19 = the block (x28 + 2 MiB, zeroed). Our address goes
+// nicinit: the card made ready, x19 = the block (start.s's, zeroed). Our address goes
 // to MAC. Waits for the cable: a server without one has nothing to do. Clobbers x0-x15,
 // x19 (512 KiB on, then), the flags.
 nicinit:
@@ -169,60 +170,70 @@ gtab:   ldrh w1, [x9], #2
         b gtab
 2:      ret
 
-// nicrx: the next frame the card has for us to FR (and up to 32 bytes behind it), its
-// length (1514 at most) to RXLEN; ne. eq: there is none, or it was damaged or too long and
-// is dropped. Clobbers x0-x2, x8-x13, v0, v1.
-nicrx:  movz x8, #GENET_HI, lsl #16
-        movk x8, #RDMA
-        ldr w9, [x8, #DMA_PROD_INDEX_R]
-        ldr w10, [x8, #DMA_CONS_INDEX_R]
-        eor w9, w9, w10
+// drain: every frame the card has for us goes to a processor's ring (`rput`, poll.s), and
+// its buffer is the card's again. One that was damaged or is too long is dropped. The
+// first processor's alone (`poll`, `bdrain`).
+// Clobbers x0-x7, x9, x16, v0-v7 and the flags (no more: `bdrain` keeps these).
+drain:  movz x16, #GENET_HI, lsl #16
+        movk x16, #RDMA
+        ldr w7, [x16, #DMA_CONS_INDEX_R] // frames we have taken (ours to count)
+1:      ldr w9, [x16, #DMA_PROD_INDEX_R] // frames the card has put in
+        eor w9, w9, w7
         tst w9, #0xffff
-        b.eq 3f
+        b.eq 9f
         dmb oshld                        // (what the card says comes before what it wrote: readl)
-        and w11, w10, #0xff
-        add w11, w11, w11, lsl #1
-        add x11, x8, x11, lsl #2         // its descriptor
-        ldp w12, w1, [x11]
-        ubfx w2, w12, #16, #12           // the length, with two bytes of padding in front
+        and w3, w7, #0xff
+        add w3, w3, w3, lsl #1
+        add x3, x16, x3, lsl #2          // its descriptor
+        ldp w4, w1, [x3]
+        ubfx w2, w4, #16, #12            // the length, with two bytes of padding in front
         sub w2, w2, #2                   // (RBUF_ALIGN_2B)
-        mov w13, #1518
-        tst w12, #0x1f                   // overrun, CRC, RXER, not an octet, too long
-        ccmp w2, w13, #2, eq             // (hi: not one to take,
-        ccmp w2, w2, #0, hi              // and then eq)
-        b.eq 2f
-        sub w13, w13, #4                 // (if the card counts the CRC in, which Linux says
-        cmp w2, w13                      // it doesn't unless CMD_CRC_FWD: a frame of 1514
-        csel w13, w13, w2, hi            // bytes still is one; what is longer than that
-        str w13, [x28, #RXLEN]           // without it is cut short, and `tcp` drops it)
-        add x1, x1, #2
-        mov x0, x25
-1:      ldp q0, q1, [x1], #32
-        stp q0, q1, [x0], #32
-        subs w2, w2, #32
-        b.pl 1b                          // (ends below zero: ne, and nothing changes that)
-2:      add w10, w10, #1
-        str w10, [x8, #DMA_CONS_INDEX_R] // the buffer is the card's again
-3:      ret
+        mov w3, #1518
+        tst w4, #0x1f                    // overrun, CRC, RXER, not an octet, too long
+        ccmp w2, w3, #2, eq
+        b.hi 2f                          // not one to take
+        sub w3, w3, #4                   // (if the card counts the CRC in, which Linux says
+        cmp w2, w3                       // it doesn't unless CMD_CRC_FWD: a frame of 1514
+        csel w2, w3, w2, hi              // bytes still is one; what is longer than that
+        add x1, x1, #2                   // without it is cut short, and `tcp` drops it)
+        rput
+2:      add w7, w7, #1
+        str w7, [x16, #DMA_CONS_INDEX_R] // the buffer is the card's again
+        b 1b
+9:      ret
 
-// txbuf: x19 = where to build the next frame to send (2 KiB of room): each frame has its
-// own buffer, the next of 256 in a circle; while the card still has all of them, wait.
-// Clobbers x16, x17.
-txbuf:  movz x16, #GENET_HI, lsl #16
+// txbuf: x19 = where to build the next frame to send (2 KiB of room), and the transmit ring
+// is this processor's (TXLOCK) until `txgo`, which must follow: each frame has its own
+// buffer, the next of 256 in a circle; while the card still has all of them, wait. Whoever
+// waits, for the ring or for the card, sees to the frames that come meanwhile (`bdrain`),
+// and then calls again: by going back to the `bl` that brought it here, which is how this
+// is to be called. Keeps x0-x15 (and x18 up); clobbers x16, x17, v0-v7 and the flags.
+// The lock: taken with `ldaxr`/`stlxr`, given back with `stlr`: what the last one to hold it
+// did (the card's count of frames put in is read after it wrote it) comes before what we do.
+txbuf:  ldaxr w16, [x26]                 // TXLOCK (x26's first)
+        cbnz w16, txwait
+        stlxr w16, w26, [x26]            // (not 0)
+        cbnz w16, txbuf
+        movz x16, #GENET_HI, lsl #16
         movk x16, #TDMA
-1:      ldr w17, [x16, #DMA_CONS_INDEX_T]
+        ldr w17, [x16, #DMA_CONS_INDEX_T]
         ldr w19, [x16, #DMA_PROD_INDEX_T]
         sub w17, w19, w17
         tst w17, #0xff00
-        b.ne 1b
+        b.ne 3f
         and x19, x19, #0xff
-        add x19, x28, x19, lsl #11
-        add x19, x19, #0x280, lsl #12    // (the transmit buffers: the block's second 512 KiB)
+        add x19, x26, x19, lsl #11       // (x26 is the first processor's x28 + SHARED)
+        add x19, x19, #0x880, lsl #12    // the transmit buffers: the block's second 512 KiB
+        sub x19, x19, #SHARED
         ret
+3:      stlr wzr, [x26]                  // No room: the ring is free while we wait
+txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
+        b bdrain                         // by way of the frames that have come)
 
 // txgo: the frame of x2 bytes at x19 (where `txbuf` said) goes out: its descriptor says so
 // (the length, QTAG 0x3f, SOP, EOP, and the card appends the CRC; it also pads what is
-// shorter than 60 bytes), and the count of frames put in moves on. Clobbers x16, x17.
+// shorter than 60 bytes), the count of frames put in moves on, and the ring is free for
+// the next (TXLOCK). Clobbers x16, x17.
 txgo:   movz x16, #GENET_HI, lsl #16
         movk x16, #TDMA
         ldr w17, [x16, #DMA_PROD_INDEX_T]
@@ -237,6 +248,7 @@ txgo:   movz x16, #GENET_HI, lsl #16
         add w17, w17, #1
         dmb oshst                        // (the frame and its descriptor first: writel)
         str w17, [x16, #DMA_PROD_INDEX_T]
+        stlr wzr, [x26]                  // TXLOCK (see `txbuf`)
         // falls through
 
 // txkick: nothing to tell this card: `txgo` has.

@@ -1,19 +1,26 @@
-// start.s: `_start` — where the image is entered, up to memory that is ours and the MMU:
-// the other cores parked, the read-only data moved out of the code's block, what a loader
-// left zeroed, page tables that say who may do what, then `setup` (port of
-// ../k15/src/start.asm). The first version: one processor, EL2 throughout, no interrupts.
-// (`reset` and `park` are in poll.s: _start falls through to setup.s.)
+// start.s: `_start`, `apstart` — where the image is entered, up to memory that is ours and the
+// MMU: the read-only data moved out of the code's block, what a loader left zeroed, page
+// tables that say who may do what, then `setup`; and where the other processors begin, up
+// to the same MMU (port of ../k15/src/start.asm, and of os.asm's `tramp`). EL2 throughout,
+// no interrupts. (`reset` and `apgo` are in poll.s: _start falls through to setup.s.)
 //
 // Memory, in blocks of 2 MiB from BASE, the 2 MiB boundary below the image (0 on a Pi,
 // 0x40000000 on virt: a gigabyte's start, and the image is 0x80000 above it):
 //   BASE           the code, zeros around it and nothing else    read-only, executed
 //   BASE + 2 MiB   the read-only data (x27), one block or more   read-only
-//   x28            this processor's BSS (zeroed)                 written
-//   x28 + 2 MiB    the card's packet buffers (zeroed): x19       written, not cached
-//   x28 + 4 MiB    the page tables: its last two pages (zeroed)  written
-//   x28 + 6 MiB    the table space: x20, to BASE + RAMSZ: x21    written; NOT zeroed
+//   x28            the first processor's BSS (zeroed), and behind
+//                  it one for each of the other MAXCPU - 1       written
+//   + 8 MiB        the card's packet buffers (zeroed): x19       written, not cached
+//   + 10 MiB       the page tables: its last two pages (zeroed)  written
+//   + 12 MiB       the table space: x20, to BASE + RAMSZ: x21    written; NOT zeroed
 // The rest of the first 4 GiB: blocks of 1 GiB, written; one of them is the devices'.
 // Nothing but the first block is executed: all else is XN, and WXN bars what is written.
+// One set of page tables serves every processor: what is a processor's own is its BSS,
+// and that is wherever its x28 says.
+.if MAXCPU != 4 || CPUBSS != 0x200000
+  .error "start.s lays out four processors' BSS of 2 MiB each"
+.endif
+.equ GO, 2040                   // (a Pi) the qword of the card's block that tells the others to go on
 
 // _start: the image's first instruction. The firmware enters here (a Pi's at 0x80000,
 // QEMU's -kernel at 0x40080000: the code runs wherever it is) in EL2 with the MMU off;
@@ -28,8 +35,8 @@
 // Gives `setup` (falling through to it by way of `shaconst`): x25-x28 and sp as os.s says,
 // x19 = the card's block (2 MiB, zeroed, not cached), x20 = the table space, x21 = its end
 // (2 MiB aligned; NOT zeroed: it is as the loader left it, and whoever uses a part zeroes
-// it). Level 2 of the page tables is at x20 - 0x2000, level 1 at x20 - 0x1000. x0-x10 are
-// scratch.
+// it). Level 2 of the page tables is at x20 - 0x2000, level 1 at x20 - 0x1000. x1-x10 are
+// scratch (x0: see `apstart`).
 .globl _start
 _start:
 .if TEST
@@ -42,32 +49,60 @@ _start:
 .else
         tbnz x0, #0, reset               // a fault: the MMU is on
 .endif
+// apstart: where each of the other processors begins, in EL2 with the MMU off and x0 = 1
+// (virt: PSCI's CPU_ON says so, `cpus`; a Pi: `apspin`, where the firmware's stub sends
+// them: it has had them wait for an address at SPIN + 8 n), and where the first goes on,
+// with x0 = its SCTLR_EL2, whose bit 0 is clear (the MMU is off), and which is left alone
+// up to the MMU. What both need comes first; then another processor skips what the
+// first makes, turns the MMU on over the same tables, and goes on to `apgo` (poll.s).
+// (For it, too, a fault is the machine's end: VBAR_EL2 is `_start`, the MMU is on.)
+apstart:
         msr daifset, #15                 // no interrupts
         msr spsel, #0
         adr x10, _start
         msr vbar_el2, x10
-        mov x0, #0x33ff
-        msr cptr_el2, x0                 // no trap for FP/SIMD
+        mov x1, #0x33ff
+        msr cptr_el2, x1                 // no trap for FP/SIMD
         and x9, x10, #-0x200000          // x9 = BASE
-.if !VIRT
-        // The other three cores wait in the firmware's stub, each for an address at
-        // SPIN + 8 n (BASE is 0 on a Pi): they get `park`, and the event that makes them
-        // look once the data has moved (the addresses are long in memory by then).
-        adr x0, park
-        stp x0, x0, [x9, #SPIN + 8]
-        str x0, [x9, #SPIN + 24]
+        // The BSS: the first processor's is the next block behind the data (link.ld's
+        // `bssoff` from BASE: a multiple of 2 MiB below 4 GiB, so one `movz`).
+        add x27, x9, #0x200, lsl #12
+        movz x28, #:abs_g1:bssoff
+        add x28, x28, x9
+        add x26, x28, #SHARED
+        add x19, x28, #0x800, lsl #12
+        add x20, x19, #0x400, lsl #12
+.if VIRT
+        tbnz x0, #0, 9f                  // another processor: all is made
+.else
+        tbz x0, #0, 2f
+        // Another processor (NOT RUN ANYWHERE YET: QEMU's raspi4b comes this far, and its
+        // first processor never says go: it has no GENET): it waits here, out of the stub,
+        // which is zeroed below, until the first has made everything it will read (`cpus`:
+        // GO, in the card's block, which the first writes around its cache; we read around
+        // ours, the MMU being off). The `isb` behind SCTLR_EL2 orders that look before all
+        // we read then.
+1:      wfe
+        ldr x1, [x19, #GO]
+        cbz x1, 1b
+        b 9f
+apspin: mov x0, #1
+        b apstart
+        // The first: the other three get out of the stub (the event that makes them look
+        // comes once the data has moved; the addresses are long in memory by then). GO is
+        // zeroed before they can look at it: memory is as the last life left it.
+2:      str xzr, [x19, #GO]
+        adr x8, apspin
+        stp x8, x8, [x9, #SPIN + 8]
+        str x8, [x9, #SPIN + 24]
 .endif
         // The read-only data (x2 = where it is, x3 = its last qword's offset: link.ld's
         // `rolast`) goes to the block behind the code's, from the top down (it can be long:
         // the two can overlap). Its qwords are whole ones: up to 7 bytes behind the image
-        // come along. The BSS: the next block behind it (link.ld's `bssoff` from BASE: a
-        // multiple of 2 MiB below 4 GiB, so one `movz`).
+        // come along.
         adr x2, robase
         movz x3, #:abs_g1:rolast
         movk x3, #:abs_g0_nc:rolast
-        add x27, x9, #0x200, lsl #12
-        movz x28, #:abs_g1:bssoff
-        add x28, x28, x9
 1:      ldr x4, [x2, x3]
         str x4, [x27, x3]
         subs x3, x3, #8
@@ -75,25 +110,22 @@ _start:
 .if !VIRT
         sev
 .endif
-        // Zeros from the table space down to BASE: the BSS, the card's and the page tables'
+        // Zeros from the table space down to BASE: every BSS, the card's and the page tables'
         // blocks, and in the first block everything that is not code: where the data was
         // (it begins at a qword: of the 4 bytes that can lie before it, objcopy made
         // zeros), and below the image what a loader left (a device tree, QEMU's or the
         // firmware's stub). The stub goes last: nobody tells us that the other cores have
-        // left it, but that takes them a few instructions, and us 8 MiB of zeros.
-        add x20, x28, #0x600, lsl #12
-        mov x0, x20
-1:      cmp x0, x28
-        csel x0, x27, x0, eq             // (not the data where it is now,
-        cmp x0, x2
-        csel x0, x10, x0, eq             // nor the code)
-        str xzr, [x0, #-8]!
-        cmp x0, x9
+        // left it, but that takes them a few instructions, and us 14 MiB of zeros.
+        mov x8, x20
+1:      cmp x8, x28
+        csel x8, x27, x8, eq             // (not the data where it is now,
+        cmp x8, x2
+        csel x8, x10, x8, eq             // nor the code)
+        str xzr, [x8, #-8]!
+        cmp x8, x9
         b.hi 1b
         add sp, x28, #STACK_OFF
         add x25, x28, #FR_OFF
-        add x26, x28, #SHARED
-        add x19, x28, #0x200, lsl #12
         orr x21, x9, #RAMSZ              // (BASE is a gigabyte's start: + is |)
         // The page tables, for 4 GiB as they are, in the last two pages of their block:
         // level 2 (our gigabyte in blocks of 2 MiB), and behind it level 1's four entries.
@@ -114,8 +146,8 @@ _start:
         orr x4, x4, x9                   // (behind x21, to the gigabyte's end: memory that
         tst x9, #0x3fffffff              // is not ours, mapped like the gigabytes below)
         b.ne 1b
-        msr ttbr0_el2, x1                // level 1 (level 2 is 0x1000 below: | 3 = a table)
-        // (x4 is what the loop made last: x3 | the gigabyte behind ours, memory)
+        // Level 1: x1 (level 2 is 0x1000 below: | 3 = a table). (x4 is what the loop made
+        // last: x3 | the gigabyte behind ours, memory)
 .if VIRT
         orr x5, x3, #8                   // 0: the devices (UART, virtio)
         sub x6, x1, #0xffd               // 1 GiB: ours
@@ -129,18 +161,24 @@ _start:
         orr x5, x5, #8
 .endif
         stp x4, x5, [x1, #16]
-        mov x0, #0x44ff                  // attributes: 0 = cached, 1 = not, 2 and up = a device's
-        msr mair_el2, x0
-        movz x0, #0x3520                 // 32 bits of address in pages of 4 KiB, the tables
-        movk x0, #0x8080, lsl #16        // read through the cache
-        msr tcr_el2, x0
+        // The MMU, on every processor (another one comes here from `apstart`, with nothing
+        // but x0, x19, x20 and x26-x28: the tables are in memory, written with the MMU off,
+        // long before it was told to come).
+9:      sub x1, x20, #1, lsl #12         // level 1
+        msr ttbr0_el2, x1
+        mov x2, #0x44ff                  // attributes: 0 = cached, 1 = not, 2 and up = a device's
+        msr mair_el2, x2
+        movz x2, #0x3520                 // 32 bits of address in pages of 4 KiB, the tables
+        movk x2, #0x8080, lsl #16        // read through the cache
+        msr tcr_el2, x2
         tlbi alle2                       // What we rely on: nothing has run with a cache on
         dsb sy                           // since the reset that emptied them (the firmware's
         isb                              // stub leaves SCTLR_EL2's M, C and I off), so no
-        mov x0, #0x1835                  // line is older than what we wrote. The TLB we
-        movk x0, #0x30cd, lsl #16        // empty. Then: M, C, I and WXN on; A and SA off
-        msr sctlr_el2, x0                // (os.s: sp moves in steps of 4, unaligned reads)
+        mov x2, #0x1835                  // line is older than what we wrote. The TLB we
+        movk x2, #0x30cd, lsl #16        // empty. Then: M, C, I and WXN on; A and SA off
+        msr sctlr_el2, x2                // (os.s: sp moves in steps of 4, unaligned reads)
         isb
+        tbnz x0, #0, apgo                // another processor: on to its own memory (poll.s)
 .ifdef DEBUG
         dbg '\n'
         b shaconst                       // (debug.s's code lies between)

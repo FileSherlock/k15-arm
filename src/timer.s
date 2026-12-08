@@ -86,6 +86,42 @@ cp64:   ldp q0, q1, [x1], #32
 // TNOW is as `tidle` has just read it. Clobbers x0-x17, v0-v7, x24, FR.
 // (x3 = where to return, until the connection is in hand: `tqslot`, `tqtail`, `tqput`,
 // `cp64`, `find` and `hold` keep it. Then the stack has it, above what C_AGE said.)
+.ifdef RACE
+// RACEWAIT age (make RACE=n IDLE=1 CAP=32, for tools/racetest.sh): `tqrun`, with a connection
+// in hand that has been quiet for long enough to be taken (\age: its C_AGE as it was), stops
+// there for up to 32 s, or until another processor has made the slot its own and has just
+// taken that connection's first request: the moment at which going on as if the slot were
+// still ours shows. RACE=1: before `tqrun` has said "in use" (`hold`), 2: after.
+// Clobbers x16, x17, x30 and the flags.
+.macro RACEWAIT age
+        ldrb w16, [x28, #NOW]
+        sub w16, w16, \age
+        and w16, w16, #0xff
+        cmp w16, #IDLE
+        b.ls .Lrw3\@
+        stp x19, x20, [sp, #-16]!
+        mrs x19, cntfrq_el0
+        lsl x19, x19, #5
+        mrs x16, cntpct_el0
+        add x19, x19, x16                // until then at most
+        mov w20, #0
+.Lrw1\@:
+        bl bdrain
+        mrs x16, cntpct_el0
+        cmp x16, x19
+        b.hs .Lrw2\@
+        ldr w16, [x24, #C_ST]
+        cmp w16, #2
+        b.hs .Lrw4\@
+        mov w20, #1                      // (below 2: it is another's, before its first request)
+        b .Lrw1\@
+.Lrw4\@:
+        cbz w20, .Lrw1\@
+.Lrw2\@:
+        ldp x19, x20, [sp], #16
+.Lrw3\@:
+.endm
+.endif
 tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how many put in
         cmp w4, w6
         b.eq 9f                          // nobody waits
@@ -111,9 +147,20 @@ tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how ma
         str wzr, [x25, #P_ADV]           // client took then, it need not take now: on the timer's
         bl find                          // word nothing new goes), and an ack that moves nothing.
         b.cs 1b                          // (The connection is no more,
+.ifdef RACE
+  .if RACE == 1
+        ldrb w17, [x24, #C_AGE]
+        RACEWAIT w17
+  .endif
+.endif
         bl hold                          // or its slot another's by now.) In use from here on, as
         b.ne 1b                          // for a packet of its client's. But this is none: when the
         stp x4, x3, [sp, #-16]!          // client was last heard is kept, and put back at the end
+.ifdef RACE
+  .if RACE == 2
+        RACEWAIT w4
+  .endif
+.endif
         ldrb w12, [x24, #C_FL2]
         and w12, w12, #~F_ARMED
         strb w12, [x24, #C_FL2]
@@ -145,7 +192,8 @@ tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how ma
 5:      bl own                           // The slot, if it still is this connection's (that may
         ldp x4, x30, [sp], #16           // have been its end), says again when its client was
         b.ne 9f                          // last heard: a slot the timer alone keeps busy is a
-        strb w4, [x24, #C_AGE]           // quiet one, to be taken when there is no room
+        add x9, x24, #C_AGE              // quiet one, to be taken when there is no room (at
+        stlrb w4, [x9]                   // once, by any processor: `stlrb`, see `tcp`'s `.Lmake`)
 9:      ret
 
 // The one thing we send unasked: a SYN-ACK again. We keep no connection for a SYN, so a
@@ -166,13 +214,13 @@ tqrun:  ldp w4, w6, [x28, #TQH]          // how many have been taken out, how ma
 
 // tnote: keep the SYN in FR (whose hash is in HKO), if it is no longer than 120 bytes
 // (they are 74) and may be answered again: it is the client's own (the third byte of
-// RXLEN is 0, as the card's `nicrx` leaves it), or one of ours, answered again for the
+// RXLEN is 0, as `rput` wrote it), or one of ours, answered again for the
 // first or the second time (that byte: which time, as `tidle` put it; 3: no more).
 // Keeps x3 and x8-x15, x17 (FR too); clobbers x0-x2, x4-x7, x16.
-tnote:  ldrh w2, [x28, #RXLEN]
+tnote:  ldurh w2, [x25, #P_LEN]
         cmp w2, #120
         b.hi 9b                          // (`tqrun`'s ret)
-        ldr w4, [x28, #RXLEN]
+        ldur w4, [x25, #P_LEN]
         add w4, w4, #1 << 16             // (RXLEN for the next time)
         tbnz w4, #18, 9b
         ldr w5, [x28, #HKO + 12]
@@ -186,25 +234,28 @@ tnote:  ldrh w2, [x28, #RXLEN]
         mov x1, x25
         b copy
 
-// tidle: the clock is read (TNOW, NOW), and the next places of the SYNs of late are looked
-// at, up to the next multiple of 8: one that has waited long enough? Then it is answered
-// again, through `tcp_sums` (x2 = its TCP header's length, which is all a SYN has), with
-// RXLEN = its length | which time this is (1 to 3) << 16 (`tnote`); one at most, and none
-// in a tick that has had one.
-// (One processor: the places are all its own. With more, each has those of its number,
-// THAND * processors + CPUN.) Clobbers x0-x17 and whatever `tcp` does.
+// tidle: the clock is read (TNOW, NOW), and the next 8 places of the SYNs of late are
+// looked at, or as many as it takes to find one that has waited long enough. That one is
+// answered again, through `tcp_sums` (x2 = its TCP header's length, which is all a SYN
+// has), with RXLEN = its length | which time this is (1 to 3) << 16 (`tnote`); one at
+// most, and none in a tick that has had one.
+// (Each processor has the places of its number, those of the frames that come to it,
+// `rput`: THAND starts as CPUN, `apgo`, and moves on by the processors that take frames.)
+// Clobbers x0-x17 and whatever `tcp` does.
 tidle:  mov x17, x30
         bl clock                         // w4 = now
         ldp x8, x6, [x28, #TMF]          // the SYNs, and when they came
         ldp w7, w5, [x28, #THAND]        // how far we are; how many places, less 1
+        ldr w12, [x26, #NCPUA]           // (so far apart are ours)
+        mov w13, #8
 1:      and w9, w7, w5
-        add w7, w7, #1
+        add w7, w7, w12
         ldr w10, [x6, x9, lsl #2]
         sub w11, w4, w10                 // how long it has been there, if anything is (signed:
         cmp w11, #512                    // one noted this very tick may be a tick ahead)
         ccmp w10, #0, #4, ge
         b.ne 2f
-        tst w7, #7
+        subs w13, w13, #1
         b.ne 1b
 2:      str w7, [x28, #THAND]            // (eq: none was)
         b.eq 9f
@@ -215,7 +266,7 @@ tidle:  mov x17, x30
         str wzr, [x6, x9, lsl #2]        // out of its place,
         add x1, x8, x9, lsl #7
         ldp w2, w5, [x1], #8             // its length, and RXLEN: that | which time this is << 16
-        str w5, [x28, #RXLEN]
+        stur w5, [x25, #P_LEN]
         mov x0, x25
         bl copy                          // into FR,
         ldur x4, [x25, #P_SEQ]

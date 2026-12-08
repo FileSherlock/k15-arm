@@ -95,6 +95,7 @@ sendrun:
         add x19, x24, #C_KIV
         mov w4, #23                      // (what it holds: application data)
         bl seal                          // x0 = its end
+        bl bdrain                        // (that took long: the card is seen to)
         ldp x3, x1, [sp, #16]            // the sequence number; from here
         ldp x30, x13, [sp], #32
         sub x2, x0, x1                   // so many bytes go,

@@ -6,7 +6,8 @@
 //   x28 = this processor's BSS base (2 MiB aligned; scalars at 0x00..0xff, scratch < 0x1000)
 //   x27 = read-only data base (`robase`, moved above code at boot)
 //   x26 = shared state across processors (TXLOCK..TXCNT, 64 bytes)
-//   x25 = FR, this processor's current Ethernet frame buffer
+//   x25 = FR, this processor's current Ethernet frame buffer (or a frame where it lies in
+//         the processor's ring: `ringn`); the frame's length is the dword in front (P_LEN)
 //   x24 = current connection slot (PSLOT=24 on port 80, TSLOT=128 on port 443)
 //
 // Conventions (every routine's header says what it takes, gives and clobbers; where it
@@ -22,8 +23,10 @@
 //     frame's base, 0, there: x25), rbp -> x20 (where it is a connection's slot: x24).
 //   Addresses: `add x, x27, #LABEL - robase` (read-only data), `add x, x28, #EQU` (BSS).
 //
-// The first version: one processor, an IPv4 address the image is built with (OURIP),
-// no DHCP, no IPv6. What is per processor is kept relative to x28 all the same.
+// An IPv4 address the image is built with (OURIP), or without one a DHCP server's (dhcp.s);
+// IPv6 for an image that is built with an address for it as well (OURIP6: ip6.s).
+// Up to MAXCPU processors (poll.s): what is each one's own is relative to x28, what they
+// share to x26 (and the tables, the card's queues, the rings: by atomic steps, see there).
 
 .include "plat.inc"
 
@@ -51,11 +54,13 @@
 
 // --- Frame offsets (relative to x25 = FR) ---
 .equ P_ADV,   0                 // how far client's ack moved
-.equ P_IP,    26                // client IPv4 address
+.equ P_IP,    26                // client IPv4 address (over IPv6: what `find` puts there for it)
 .equ P_PORTS, 34                // client port | our port (wire order)
 .equ P_SEQ,   38                // client sequence number (host order in `tcp`)
 .equ P_ACK,   42                // client ack (host order in `tcp`)
 .equ P_FL,    47                // TCP flags
+.equ P_LEN,   -16               // in front of a frame, in FR or in a ring's place: dword, its length
+                                // (bits 16 up: which time `tidle` answers a SYN again)
 .equ P_WIN,   48                // client window (wire halfword)
 .equ P_MORE,  52                // 1: data to acknowledge now
 .equ P_EV,    53                // response events (`tcp.tx`):
@@ -68,22 +73,26 @@
 // --- Shared cross-processor offsets (relative to x26) ---
 .equ MAXCPU,  4
 .equ TXLOCK,  0x00              // dword: held from `txbuf` to `txgo`
-.equ NCPUM,   0x04              // dword: active processors - 1
+                                // (0x04: free)
 .equ MYIP,    0x08              // dword: DHCP IPv4 address (0: none yet)
-.equ DHT,     0x0c              // dword: next DHCP tick (1/2048 s)
-.equ DHB,     0x10              // byte:  DHCP unacked tries
-.equ DHA,     0x14              // dword: requested IPv4 address
-.equ DHX,     0x18              // qword: DHCP transaction id (from `rand`)
+.equ DHA,     0x0c              // dword: requested IPv4 address (0: any; behind MYIP: dhcp.s)
+.equ DHB,     0x10              // dword: DHCP unacked tries (0: we are not asking)
+.equ DHT,     0x14              // dword: next DHCP tick (1/2048 s; behind DHB: dhcp.s)
+.equ DHX,     0x18              // qword: DHCP transaction id (from `rand`), and behind its four
+                                //        bytes what a message has there: seconds asked, flags
 .equ TXCNT,   0x20              // qword: total frames queued
-.equ RNGL,    0x28              // dword: held while a processor is at the RNG200's FIFO (`rand`)
+.equ RNGL,    0x28              // dword: held while a processor is at the generator all share (`rand`)
+.equ NCPU,    0x2c              // dword: other processors that have taken a number (`apgo`)
+.equ NCPUM,   0x30              // dword: processors that take frames - 1 (`cpus`; a mask: `rput`)
+.equ NCPUA,   0x34              // dword: processors that take frames (behind NCPUM; 0: not counted yet)
 
 // --- Per-processor BSS offsets (relative to x28) ---
 // Scalars at 0x00..0xff: single-instruction ldrb/ldrh/ldr/ldp/stp off x28.
-.equ RXLEN,    0x00             // dword: length of frame in FR (bits 16 up: which time `tidle` answers a SYN again)
+.equ CPUN,     0x00             // dword: processor index (0..3)
 .equ HSNEXT,   0x04             // dword: handshake buffers scanned (`hsnew`)
 .equ NOW,      0x08             // byte:  time in 64 s units (C_AGE)
 .equ TXK,      0x09             // byte:  1 = queued frames need kick
-.equ CPUN,     0x0c             // dword: processor index (0..3)
+.equ SUITE,    0x0c             // dword: 0 if ClientHello offers 13 01, else -1
 .equ TT,       0x10             // 16B:   TLS connection table (qword addr, qword buckets)
 .equ PT,       0x20             // 16B:   port 80 table (qword addr, qword buckets)
 .equ TPOS,     0x30             // qword: transcript hash cursor (`thash`)
@@ -93,13 +102,13 @@
 .equ TMF,      0x50             // qword: recent SYNs frames (`tnote`)
 .equ TMT,      0x58             // qword: recent SYNs times (`tnote`)
 .equ HSP,      0x60             // qword: handshake buffers (`hsnew`): the table space's start (`tables`)
-.equ MYRING,   0x68             // qword: this processor's frame ring
+.equ CNTDIV,   0x68             // qword: CNTFRQ_EL0 >> 11 (ticks per 1/2048 s)
 .equ TXBLOB,   0x70             // qword: current response pointer (`geom`)
 .equ SEGP,     0x78             // qword: current segment data start
 .equ TQB,      0x80             // qword: RTO waiting queue (`tarm`)
-.equ CNTDIV,   0x88             // qword: CNTFRQ_EL0 >> 11 (ticks per 1/2048 s)
-.equ SUITE,    0x90             // dword: 0 if ClientHello offers 13 01, else -1
-.equ HSMASK,   0x94             // dword: n - 1 handshake/ring mask
+.equ MYRING,   0x88             // qword: this processor's ring of frames (`rput`, `ringn`; behind TQB: `apgo`)
+.equ HSMASK,   0x90             // dword: n - 1 handshake/ring mask; and a dword that stays zero: behind
+                                //        MYRING the two are a qword (`ringn`, `rput`)
 .equ POOLN,    0x98             // dword: remaining ECDSA nonces in pool
 .equ POOLFILL, 0x9c             // dword: nonce fill progress (128 * count)
 .equ BORN,     0xa0             // dword: boot tick
@@ -107,7 +116,7 @@
 .equ TMMASK,   0xa8             // dword: recent-SYN / timer queue mask (THAND | TMMASK | TNOW: timer.s)
 .equ TNOW,     0xac             // dword: current time in 1/2048 s ticks (`clock`)
 .equ TLAST,    0xb0             // dword: last SYN resend tick
-.equ RSTEP,    0xb4             // dword: byte stride between per-CPU rings
+.equ RSTEP,    0xb4             // dword: how far apart the processors' rings are (and their queues, TQB)
 .equ TXM,      0xb8             // dword: segment payload size (`geom`)
 .equ TXP,      0xbc             // dword: response bytes per record
 .equ TXL,      0xc0             // dword: response total length
@@ -116,7 +125,6 @@
 .equ TXLIM,    0xcc             // dword: seq number allowed by client window
 .equ TQH,      0xd0             // dword: RTO queue head
 .equ TQT,      0xd4             // dword: RTO queue tail
-.equ RBASE,    0xd8             // qword: first processor's frame ring (`drain`)
 
 // SHA-256 state within reach of `ldp w` (< 256) and `ldp q` (< 1024) off x28.
 .equ SH,       0x00e0           // 32B:  SHA-256 working state (words in swapped pairs: `shablk`)
@@ -173,6 +181,7 @@
 
 // Page-aligned buffers: `add x, x28, #(OFF >> 12), lsl #12` is one instruction.
 .equ FR_OFF,   0x04000          // 2 KiB: this processor's FR buffer (x25)
+.equ RXLEN,    FR_OFF + P_LEN   // dword: the length of the frame in FR, where a frame has it: in front
 .equ STACK_OFF,0x10000          // stack top (grows down toward 0x05000)
 .equ TR,       0x10000          // 64 KiB: handshake transcript
 .equ VB,       0x20000          // 64 KiB: client record tag buffer
@@ -214,7 +223,11 @@
 
 // Timer queue entry (`tarm`)
 .equ T_RTO,     0
+.ifdef OURIP6                   // (An image with IPv6: the frame's type's second byte, which is
+.equ T_VAIN,    13             // 0 over IPv4 and after `tcp6`: 22 is the client's address there)
+.else
 .equ T_VAIN,    22             // byte: sent to in vain, so often in a row (timer.s)
+.endif
 .equ T_TIME,    38
 .equ T_ACK,     42
 .equ T_TRY,     46
@@ -288,6 +301,9 @@
 robase:
 SR:     .byte 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11      // AES ShiftRows, for `tbl` (`aesr`),
         .byte 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12      // and each column's bytes one further on
+.ifdef OURIP6
+IP6:    .quad IP6A, IP6B                // our IPv6 address (make IP6=...), as it is in a packet
+.endif
 
 L_DER:  .byte 32, 7;  .ascii "derived"
 L_SHTS: .byte 32, 12; .ascii "s hs traffic"
@@ -310,16 +326,18 @@ T_GZ:   .byte 4;  .ascii "gzip"
 H_HOST: .byte 6;  .ascii "*host:"
 
 .ifndef OURIP
-DHHDR:  .byte 8, 0, 0x45, 0, 328 >> 8, 328 & 255, 0, 0, 0, 0
-        .byte 64, 17, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255
-        .byte 0, 68, 0, 67, 308 >> 8, 308 & 255, 0, 0
-        .byte 1, 1, 6, 0
-.equ DHHLEN, . - DHHDR
+// What every DHCP message of ours has (`dhsend`). DHHDR: the 32 bytes behind the frame's
+// type: IPv4, 328 bytes, UDP, to everybody; from port 68 to port 67, 308 bytes; a request,
+// of an Ethernet card. DHOPT: the 8 bytes from 278 on: the four that say there are options,
+// which message this is (53: DISCOVER), and that this was all (255).
+        .fill (robase - .) & 15, 1, 0   // (`ldp q`: a multiple of 16 from x27, wherever that is)
+DHHDR:  .byte 0x45, 0, 328 >> 8, 328 & 255, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0
+        .byte 255, 255, 255, 255, 0, 68, 0, 67, 308 >> 8, 308 & 255, 0, 0, 1, 1, 6, 0
+DHOPT:  .byte 0x63, 0x82, 0x53, 0x63, 53, 1, 1, 255
 .endif
 
 .ifdef OURIP6
-.balign 8
-IP6:    .quad IP6A, IP6B
+SYNOP6: .byte 2, 4, 1440 >> 8, 1440 & 255, 1, 3, 3, 0   // (SYNOPT over IPv6, in front of it: `tcp_seg`)
 .endif
 
 SYNOPT: .byte 2, 4, 1460 >> 8, 1460 & 255, 1, 3, 3, 0
@@ -424,6 +442,44 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
         li w17, -(\c)
         sub \rd, \rn, x17
   .endif
+.endm
+
+// --- The rings (poll.s: `poll` and `rput`; here, for test/drv.s stands before poll.s) ---
+// A processor's ring (MYRING; `tables`, `apgo`): two counts, 64 bytes apart, of the frames
+// the first processor has put in (at 0: its to write) and of those the ring's processor has
+// taken out (at 64: its to write); then n places of 2 KiB (n = HSMASK + 1), the first one
+// 2 KiB from the ring's start: a frame's length (P_LEN: 16 bytes in front of it), and the
+// frame, as it came.
+// A count is written with `stlr` and read with `ldar` by the other side, which makes what
+// went before it on the one side come before what follows on the other: a frame is in its
+// place, all of it, before the count that says so, and whoever sees that count reads the
+// frame after; a place's frame has been read, and answered, before the count that gives
+// the place back, and whoever sees that count writes there after.
+
+// ringn none: x25 = the next frame in this processor's ring, where it stays until `ringd`
+// (its length in front of it); if there is none, on to \none (with hs, and x25 is junk).
+// x19 = where the ring's count of frames taken out is, w20 = that count: `ringd` wants
+// them as they are. Clobbers x17 and the flags.
+.if HSMASK - MYRING - 8
+  .error "ringn and rput read MYRING | HSMASK (and the zeros behind it) as a pair"
+.endif
+.macro ringn none
+        ldp x19, x17, [x28, #MYRING]     // (and HSMASK: n - 1)
+        ldar w25, [x19]                  // frames put in (see above),
+        ldr w20, [x19, #64]!             // frames taken out
+        cmp w25, w20
+        b.eq \none
+        and w17, w20, w17
+        add x25, x19, x17, lsl #11
+        add x25, x25, #2048 + 16 - 64
+.endm
+// ringd: that frame is done with: its place is the first processor's to fill again. x25
+// still points there: whoever needs FR next says so (`poll`, where there is no frame).
+// eq, and lo, at every 32nd frame.
+.macro ringd
+        add w20, w20, #1
+        stlr w20, [x19]                  // (see above: nothing of ours looks at the frame after this)
+        tst w20, #31
 .endm
 
 // --- Subsystems (.text: instructions only) ---

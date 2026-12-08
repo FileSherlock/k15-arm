@@ -1,6 +1,6 @@
 // conn.s: `find`, `hold`, `own`, `key`, `ckx` (and `prf`) — the tables of connections, the
-// keyed hash that places them, and the SYN cookie (port of ../k15/src/conn.asm; IPv4 only:
-// no `prf6`).
+// keyed hash that places them, and the SYN cookie (port of ../k15/src/conn.asm; `find6`,
+// and `prf6` for the tests, only in an image with IPv6: OURIP6).
 //
 // In this file: x24 = a slot, x25 = FR. Nothing here touches x0-x3 (`prf` reads x1).
 
@@ -23,7 +23,7 @@
 // Each slot is looked at once (`own`: its first eight bytes, in one load), and what is said
 // of it is said of that look: CLAIMQ is the slot as it was found free or quiet, to the bit,
 // for a taker that asks for the slot in one step, if it still is so (x86: `lock cmpxchg` in
-// `tcp.make`; here `ldaxr`/`stlxr`, should a second processor ever take slots).
+// `tcp.make`; here `ldaxr`/`stlxr`, in `tcp`'s `.Lmake`).
 // The slots are ranked in one number, the smaller the better: a free one is minus the free
 // ones seen in its bucket so far (so the second bucket's win only once they are more than
 // the first's), one in use (C_AGE - NOW - 2) mod 256, which is 254 - how long it has been
@@ -31,10 +31,13 @@
 // makes 255: the next packet of its own, a unit on, would leave C_AGE as it is, and it is by
 // changing C_AGE that its processor says "in use": `hold`.)
 find:   mov x17, x30
+.ifdef OURIP6
+        ldrb w4, [x25, #12]              // (the frame's type: 0x0008, or 0xdd86 for one that
+        tbnz w4, #7, find6               // came over IPv6: `tcp6`)
+.endif
         ldur q0, [x25, #22]              // (`prf`, of the frame in hand)
-        mov v0.s[0], wzr
-        add x9, x28, #HKS
-        bl aesr
+        bl prfq
+.Lfhko:
         str q0, [x28, #HKO]
         ldrb w4, [x25, #P_PORTS + 2]     // (our port: 0x0050 or 0x01bb)
         ldp x10, x11, [x28, #PT]         // the table for port 80: where, how many buckets,
@@ -73,6 +76,27 @@ find:   mov x17, x30
         cbnz w15, 2b                     // then the second bucket
         subs x24, x13, #0                // (cs; eq: no slot)
 9:      ret x17
+.ifdef OURIP6
+// find6: `find`'s start for a frame that came over IPv6, as `tcp6` left it. The hash is of
+// the client's 16 bytes, and, through the cipher a second time, of the ports (`prf6`: so
+// that what one address and port is told, the cookie, is of no use to another). What
+// stands for the client in a slot's four bytes of address (P_IP) is 32 bits of that hash,
+// never 0: nobody can pick an address that looks like another's there, as nobody has the
+// key.
+find6:  ldur q0, [x25, #14]              // the address: bytes 14 to 25,
+        ldur w4, [x25, #30]
+        mov v0.s[3], w4                  // and 30 to 33
+        add x9, x28, #HKS
+        bl aesr
+        ldur s1, [x25, #P_PORTS]         // (and zeros behind them)
+        eor v0.16b, v0.16b, v1.16b
+        add x9, x28, #HKS
+        bl aesr
+        mov w4, v0.s[3]
+        orr w4, w4, #1
+        stur w4, [x25, #P_IP]
+        b .Lfhko
+.endif
 
 // hold: the slot at x24, which `find` says is the connection's whose packet is in FR, is in
 // use from here on: its C_AGE says now, and w4 = what it said (when the client was last
@@ -81,16 +105,22 @@ find:   mov x17, x30
 // taker's): before anything is done with a connection, for a packet of its client's or
 // because its timer has run (`tqrun`), its processor says "in use" by changing one of the
 // eight bytes a taker asks for, and then looks, in one load, whether the slot still is this
-// connection's. (One processor, for now: the byte is read and written in two steps. With
-// more, they are one: `ldaxrb`/`stlxrb` on C_AGE, where x86 has `xchg`.)
+// connection's. The byte is read and written in one step (`ldaxrb`/`stlxrb`, where x86 has
+// `xchg`), and the taker's eight are (`ldaxr`/`stlxr`), so one of the two steps comes
+// first. Ours: then the taker's finds a byte changed (a slot it may take has been quiet
+// for longer than IDLE, so C_AGE is not what NOW is), and it lets go. The taker's: then our
+// `ldaxrb` has read what it wrote, and no load of ours behind an `ldaxrb` sees less than
+// that did: the look finds the taker's address, and we let go. Never both.
 // own: only that look: eq if the slot at x24 is the connection's whose packet is in FR.
 // x9 = the slot's first eight bytes, as that look saw them. (And cc, always.)
 // key: the same for the eight bytes x9; x6 = the client's address and port, as a slot has
 // them, << 16 (`find`).
 // All three keep x0-x3 and x5 (and x8, x10 up); clobber x6, x7, x9 (`hold`: and w4).
 hold:   ldrb w6, [x28, #NOW]
-        ldrb w4, [x24, #C_AGE]
-        strb w6, [x24, #C_AGE]
+        add x7, x24, #C_AGE
+1:      ldaxrb w4, [x7]
+        stlxrb w9, w6, [x7]
+        cbnz w9, 1b
         // falls through
 own:    ldr x9, [x24]
 key:    ldur w6, [x25, #P_IP]
@@ -106,12 +136,30 @@ key:    ldur w6, [x25, #P_IP]
 // eleven round keys that are simply random, made at boot (HKS; they never leave this
 // machine, and of the hash a client sees no more than the cookie). Its four words pick the
 // two buckets (0, 1), make the cookie (2: W) and place a segment kept for later and a SYN
-// of late (3). Keeps all but x9 and v1-v7 (x1 too). (`find` does the same inside; this
-// one is for the tests.)
-.if TEST
-prf:    ldur q0, [x1, #22]               // (four bytes of the IP header that do not count)
-        mov v0.s[0], wzr
+// of late (3). Keeps all but x9 and v1-v7 (x1 too). (This one is for `drain`, and for the
+// tests; `find` has the frame in FR, and comes in at prfq with its 16 bytes in v0.)
+prf:
+.ifdef OURIP6
+        ldrb w9, [x1, #12]               // (a frame of IPv6, 86 dd: its hash is `prf6`; x5 too)
+        tbnz w9, #7, prf6
+.endif
+        ldur q0, [x1, #22]               // (four bytes of the IP header that do not count)
+prfq:   mov v0.s[0], wzr
         add x9, x28, #HKS
+        b aesr
+.ifdef OURIP6
+// prf6: the same for a frame of IPv6 at x1 as it came (before `tcp6`: for `drain`, which
+// comes by way of `prf`): of its sender's address, and, through the cipher a second time,
+// of its ports. This is what `find6` makes of the frame as `tcp6` leaves it. Clobbers x5,
+// x9, v1-v7 (not x16: the card's `drain` has its queue there).
+prf6:   mov x5, x30
+        ldur q0, [x1, #22]
+        add x9, x28, #HKS
+        bl aesr
+        ldur s1, [x1, #54]
+        eor v0.16b, v0.16b, v1.16b
+        add x9, x28, #HKS
+        mov x30, x5
         b aesr
 .endif
 

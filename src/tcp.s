@@ -1,11 +1,14 @@
 // tcp.s: `tcp`, what a frame that came is and does (port of ../k15/src/tcp.asm): ARP, the
 // IPv4 dispatch, SYN cookies, the TCP state machine, and how a response is sent and sent
-// again (`.Ltx`). The first version: one processor, the address the image is built with
-// (OURIP): nothing of DHCP, IPv6, or of slots changing hands between processors.
+// again (`.Ltx`). Our address is the one the image is built with (OURIP), or the one a
+// DHCP server gave us (MYIP: what is UDP for us goes to `dhcp`). IPv6, in an image built
+// with an address for it (OURIP6), comes in at `.Larp`: `tcp6` (ip6.s). (A slot that
+// changes hands between processors: `.Lmake`; conn.s.)
 //
-// tcp: handle the frame in FR (x25; RXLEN bytes). FR stays as it came, except that its
-// sequence number and ack are turned into host order (P_SEQ, P_ACK) and the IP header's
-// end becomes TCP's pseudo header; what we send is built in the card's frames (`tcp_seg`).
+// tcp: handle the frame in FR (x25; RXLEN bytes: the dword in front of it, P_LEN, wherever
+// x25 is). FR stays as it came, except that its sequence number and ack are turned into
+// host order (P_SEQ, P_ACK) and the IP header's end becomes TCP's pseudo header; what we
+// send is built in the card's frames (`tcp_seg`).
 // Keeps x19-x23 (`ecin`), clobbers the rest of what is scratch.
 //
 // Each connection knows the next byte it expects from the client (C_NXT), our next byte
@@ -74,23 +77,30 @@ tcp:    mov x16, x30
 .ifdef OURIP
         li w17, OURIP
 .else
-        ldr w17, [x26, #MYIP]            // (no address yet, and until `dhcp` is here nobody
-        cbz w17, ecout                   // to ask for one: nothing is ours)
+        ldr w17, [x26, #MYIP]            // (or the one we were given; 0: none yet)
 .endif
         ldrh w0, [x25, #12]              // w0 = the frame's type, and behind it what IPv4 has
         ldrh w1, [x25, #20]              // as its fragment's place and ARP as its operation
         orr w0, w0, w1, lsl #16
-        ldr w2, [x28, #RXLEN]
+        ldur w2, [x25, #P_LEN]
         and w3, w0, #0xff3fffff          // IPv4, no options, not a fragment, TCP, to us, all of
+.ifdef OURIP
         ldrb w1, [x25, #14]              // it in this frame, the TCP checksum right: nothing
         cmp w1, #0x45                    // else gets any further. (The IP header has a checksum
         ldrb w1, [x25, #23]              // of its own, but what we use of it is fixed here or
         ccmp w1, #6, #0, eq              // goes into TCP's.) (IPv4 first: nearly every frame
+.else                                    // (The same, the two bytes kept: w5 for `.Larp`, w7
+        ldrb w5, [x25, #14]              // also for what follows `csum`; and while we have no
+        ldrb w7, [x25, #23]              // address, nothing is to us.)
+        cmp w5, #0x45
+        ccmp w17, #0, #4, eq
+        ccmp w7, #6, #0, ne
+.endif
         ccmp w3, #8, #0, eq              // is; else `.Larp`.)
         ldur w1, [x25, #30]
         ccmp w1, w17, #0, eq
         b.ne .Larp
-        ldrh w22, [x25, #16]
+.Lall:  ldrh w22, [x25, #16]
         rev16 w22, w22                   // IP's total length
         add w1, w22, #14
         sub w22, w22, #20                // TCP's length: its header's 20 bytes at least (asked
@@ -103,6 +113,9 @@ tcp:    mov x16, x30
         add x1, x25, #22
         add w2, w22, #12
         bl csum                          // w4 = the sum of x2 bytes at x1 (odd or not): 0, if
+.ifndef OURIP
+        tbnz w7, #0, dhcp                // (UDP, which `.Larp` sent here: `dhcp`)
+.endif
         cbnz w4, ecout                   // the segment's checksum is right
         mov w2, w22
 .Lsums: ldrh w3, [x25, #36]              // (x2 = TCP's length.) Our port:
@@ -136,7 +149,7 @@ tcp:    mov x16, x30
         bl ackno                         // is (`ackno`: one number, and the one a host has that
         cmp w0, w19                      // knows no more of the connection than our segments),
         b.ne ecout                       // that was the connection
-.Lfree: str wzr, [x24, #C_IP]
+.Lfree: stlr wzr, [x24]                  // (C_IP. `stlr`: see `.Lmake`)
         b ecout
 
 .Lnrst: tbz w23, #1, .Lnsyn
@@ -197,8 +210,13 @@ tcp:    mov x16, x30
         cinc w3, w3, hs                  // the client's
         cmp w22, #1220
         cinc w3, w3, hs
+.ifdef OURIP6                            // (Over IPv6, 1220 is the most: with its headers that
+        ldrb w0, [x25, #12]              // is the 1280 bytes every link of IPv6 has to carry, so
+        tbnz w0, #7, .Lsix               // no path is too narrow for a segment of ours, and
+.endif                                   // nobody has to tell us that one was.)
         cmp w22, #1440
         cinc w3, w3, hs
+.Lsix:
         add w3, w3, w23, lsl #2
         add w0, w19, #1                  // (the SYN takes a sequence number, and so does ours)
         mov w4, #0x12                    // SYN|ACK. Its options: what we take in one segment,
@@ -244,13 +262,33 @@ tcp:    mov x16, x30
   .error "tcp.s (.Lwalk) writes C_T0 and C_RTO in one"
 .endif
 .Lmake: cbz x24, .Lrst                   // (there is no room for it: refused)
-        ldrb w0, [x28, #NOW]             // The slot becomes this connection's. Its first eight
+        ldr x3, [x28, #CLAIMQ]           // (the slot as `find` saw it)
+.Lmk1:  ldrb w0, [x28, #NOW]             // The slot becomes this connection's. Its first eight
         ldrh w1, [x25, #P_PORTS]         // bytes: the client's address and port, its flags, and
         orr w1, w1, w0, lsl #24          // the time (C_AGE): from here on it is not one that
         sub w2, w20, #1                  // has long been quiet, for anybody to take. (The flags:
         bfi w1, w2, #18, #2              // what the SYN-ACK noted in our sequence number: the
         ldur w0, [x25, #P_IP]            // client's segment size, bits 2 and 3 of C_FLG.)
-        stp w0, w1, [x24, #C_IP]
+.ifdef OURIP6                            // (Over IPv6 it is 1,220 bytes at most, see `.Lsyn`,
+        ldrb w16, [x25, #12]             // also for a client whose ack says that our SYN-ACK
+        tbz w16, #7, .Lcl                // noted more: what the SYN-ACK noted is the client's
+        and w16, w1, #1 << 19            // to send back, or not. The fourth size becomes the
+        bic w1, w1, w16, lsr #1          // third.)
+.Lcl:
+.endif
+        orr x0, x0, x1, lsl #32
+        // In one step, and only if the slot still is as it was seen: another processor may
+        // have taken it since for a connection of its own, or the one whose it was may be at
+        // work on it again (`hold`, conn.s, has why never both happen). Then this packet is
+        // as good as lost, and will come again. The slot's last processor gave it up with
+        // an `stlr` (`.Lfree`, `.Lreset`; `tqrun`, which puts C_AGE back), or has not
+        // touched it for longer than IDLE: all it wrote there is behind what this `ldaxr`
+        // sees, and nothing of it can land on what we write from here on.
+1:      ldaxr x1, [x24]
+        cmp x1, x3
+        b.ne ecout
+        stlxr w1, x0, [x24]
+        cbnz w1, 1b
         ldr w0, [x28, #HKO + 12]         // (its SYN-ACK has arrived: `tnote`)
         ldr w1, [x28, #TMMASK]
         and w0, w0, w1
@@ -332,7 +370,9 @@ tcp:    mov x16, x30
         lsr w8, w8, #19                  // w8 = 0: only its ack is old)
 .Lodd:  tbz w0, #4, .Lstale              // (F_SYN)
         bl ckx
-        b.eq .Lmake
+        b.ne .Lstale
+        ldr x3, [x24]                    // (the slot is ours, and held: as it is)
+        b .Lmk1
 .Lstale: cbz w8, .Lak
 .Lbare: adr x30, ecout                   // (an ack and nothing else, from where we are)
 // .Lba: a segment that is an ack and nothing else, from where we are (C_SND): `tcp_send` of
@@ -831,26 +871,33 @@ tcp:    mov x16, x30
 1:      mov w3, w20
         b .Lsq
 .Lreset: ldr w3, [x24, #C_SND]           // we can't go on with this connection: forget it and
-        str wzr, [x24, #C_IP]            // say so (`tcp_seg` takes nothing from the slot)
+        stlr wzr, [x24]                  // say so (`tcp_seg` takes nothing from the slot)
         b .Lrs1
 
         // An ARP request for our address (all of it: what lies behind a shorter frame is the
         // frame before it) is answered; anything else that is not IPv4 for us gets nothing.
         // (w0 = type | operation << 16, w2 = RXLEN, w17 = our address)
-.Larp:  li w1, 0x01000608
+.Larp:
+.ifndef OURIP                            // (Where our address is somebody's to give: UDP over
+        cmp w5, #0x45                    // IPv4, no options, not a fragment, to whatever
+        ccmp w7, #17, #0, eq             // address, all of it in this frame (`.Lall`): it may
+        ccmp w3, #8, #0, eq              // be what a DHCP server says, `dhcp`. And while we
+        b.eq .Lall                       // have no address, nothing else of IPv4 or ARP is
+.ifdef OURIP6                            // for us.)
+        cbz w17, tcp6
+.else
+        cbz w17, ecout
+.endif
+.endif
+        li w1, 0x01000608
         cmp w2, #42
         ccmp w0, w1, #0, hs
         ldur w3, [x25, #38]
         ccmp w3, w17, #0, eq
 .ifdef OURIP6
-        b.eq 1f
-        and w1, w0, #0xffff              // (what is neither may be IPv6, where we have an
-        cmp w1, #8                       // address for that: `tcp6`, entered as we are, inside
-        b.ne tcp6                        // `ecin`)
-        b ecout
-1:
-.else
-        b.ne ecout
+        b.ne tcp6                        // (what is neither may be IPv6, where we have an
+.else                                    // address for that: `tcp6`, entered as we are,
+        b.ne ecout                       // inside `ecin`)
 .endif
         bl txbuf                         // x19 = a frame for the answer
         mov x0, x19
@@ -863,5 +910,5 @@ tcp:    mov x16, x30
         ldur q0, [x25, #22]              // the request's sender is its target (and six bytes
         stur q0, [x0, #20]               // more, which are not sent)
         mov w2, #42
-        bl txgo
+txout:  bl txgo                          // (`dhsend` and `nd` end here too)
         b ecout

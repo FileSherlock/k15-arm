@@ -4,7 +4,7 @@
 # PCIe). The server runs Debian, which the image replaces by kexec; a reset (PSCI's
 # SYSTEM_RESET, which is what a fault ends in, or `hcloud server reset <name>`) brings
 # Debian back.
-#   deploy  builds `make PLAT=hz B=build-hz IP=$HZ NAME=$HZ CERT=cert-hz` (a private CA and
+#   deploy  builds `make PLAT=hz B=build-hz IP=$IP IP6=$IP6 NAME=$HZ CERT=cert-hz` (a private CA and
 #           a leaf for that address, made in cert-hz/ the first time), copies the image to
 #           root@$HZ (ssh with $KEY), installs kexec-tools there if it is not, loads the
 #           image (-i: purgatory would hash all RAMSZ of it with the caches off) and
@@ -14,7 +14,10 @@
 #           where the server is and what its page is) abuse.py, hellofuzz.py (2000), load.py
 #           seq 100 and burst 32,64, and sitecheck.py quick if the site is k15's test site
 #   all     (the default) all three
-# Environment: HZ (the server's IPv4 address: there is no default), KEY (~/.ssh/hetzner),
+# Environment: HZ (the server's IPv4 address: there is no default), IP (the address built
+# into the image: $HZ; IP= for none: it asks the host's DHCP server, which gives it $HZ),
+# IP6 (an IPv6 address as well: one of the server's /64, which the host routes to it as
+# soon as a neighbour answers for it), MAKEARGS (more for make: CAP=32 IDLE=1), KEY (~/.ssh/hetzner),
 # B (build-hz), CERT (cert-hz), SITE (www; k15's test site: python3 -B ../k15/tools/mksite.py
 # build-hz/www 1, SITE=build-hz/www).
 # `check` takes PORT and HPORT too (443, 80): HZ=127.0.0.1 PORT=9443 HPORT=9080 B=build-hzq
@@ -25,12 +28,13 @@ HZ=${HZ:?the address of the server}
 KEY=${KEY:-$HOME/.ssh/hetzner}
 export B=${B:-build-hz}
 K15=$(cd "${K15:-../k15}" && pwd) || exit 1
-SSH="ssh -i $KEY -o BatchMode=yes -o ConnectTimeout=10"
+SSH="ssh -i $KEY -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
 
 deploy() {
-    make -s PLAT=hz B="$B" IP="$HZ" NAME="$HZ" CERT="${CERT:-cert-hz}" || exit 1
-    scp -q -i "$KEY" -o BatchMode=yes "$B/kernel8.img" "root@$HZ:/root/k15.img" || exit 1
-    $SSH "root@$HZ" 'command -v kexec >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q kexec-tools >/dev/null
+    # shellcheck disable=SC2086
+    make -s PLAT=hz B="$B" IP="${IP-$HZ}" IP6="${IP6:-}" NAME="$HZ" CERT="${CERT:-cert-hz}" ${MAKEARGS:-} || exit 1
+    scp -q -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$B/kernel8.img" "root@$HZ:/root/k15.img" || exit 1
+    $SSH "root@$HZ" 'command -v kexec >/dev/null || { apt-get update -q >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y -q kexec-tools >/dev/null; }
         kexec -i -l /root/k15.img || exit 1
         nohup sh -c "sleep 1; kexec -e" </dev/null >/dev/null 2>&1 &' || exit 1
     echo "deployed: $B/kernel8.img to $HZ"

@@ -91,8 +91,10 @@ for k in range(3): counted("tqrun (back)", "tqrun")          # (to the back of t
 sl = r.data(U.slot(FL2=0))
 for k in range(3): counted("tarm", "tarm", s={24: sl})
 # -- boot: (more of boot's entries here)
-# virtio.s's nicrx (frames of 60 and 1514 bytes), txbuf, txgo, txkick, on queues that are only
-# memory (their used rings say NO_NOTIFY: the device is never told; N = 256).
+# virtio.s's drain (one frame, of 60 and of 1514 bytes, to our ring; then poll.s's ringn and
+# ringd for it: test/drv.s's tring, which is the two and a mov), txbuf, txgo, txkick, on
+# queues that are only memory (their used rings say NO_NOTIFY: the device is never told;
+# N = 256).
 import struct
 rq, tq = 0x44000000, 0x44100000
 def vq(at, used, avail, ring=b""):          # flags, idx (and entries) of a used ring; the avail idx
@@ -103,7 +105,9 @@ r.call("copy", U.bss("VTX"), r.data(struct.pack("<QIIQ", tq, 2**32 - 256, 0, tq 
 for n in (60, 1514):
     for _ in range(4):
         vq(rq, 1, 256, struct.pack("<II", 5, n + 12))
-        counted("nicrx %d" % n, "nicrx")
+        counted("drain %d" % n, "drain")
+        counted("ringn, ringd", "tring")
+U.poke(r, U.TXV, bytes(8))                                    # (the card's own `txbuf`, `txgo`, `txkick`: test/drv.s)
 for _ in range(4):
     vq(tq, 0, 0)
     counted("txbuf", "txbuf")

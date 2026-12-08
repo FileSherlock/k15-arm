@@ -16,9 +16,10 @@ ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
 	--defsym VIRT=$(if $(filter virt hz,$(PLAT)),1,0) --defsym HZ=$(if $(filter hz,$(PLAT)),1,0) \
 	-I src -I $(B) -I test
 # make CAP=n: no more than n slots in each connection table (to test full ones). TSHARE=n:
-# the TLS table gets 1/2^n of the tables' memory (3). IDLE=n: see os.s. DEBUG=1: see above. (Said to make, not
+# the TLS table gets 1/2^n of the tables' memory (3). IDLE=n: see os.s. DEBUG=1: see above. RACE=n (tests): the
+# timer stops in the middle of a connection it has in hand (timer.s, tools/racetest.sh). (Said to make, not
 # found in the environment; $(B)/opts changes when they do.)
-OPTS := $(strip $(foreach v,CAP TSHARE IDLE DEBUG,$(if $(filter command line,$(origin $(v))),--defsym $(v)=$($(v)))))
+OPTS := $(strip $(foreach v,CAP TSHARE IDLE DEBUG RACE,$(if $(filter command line,$(origin $(v))),--defsym $(v)=$($(v)))))
 ASFLAGS += $(OPTS)
 
 all: $(B)/kernel8.img
@@ -49,14 +50,15 @@ $(B)/kernel8.img: $(B)/os.elf
 # CERT: the server's identity, $(CERT)/server.key and server.pem. Made on the first build
 #   (a private CA and a leaf) for NAME (default 127.0.0.1) and the further names of
 #   SAN='a b'; or a real certificate's two files, put there.
-# IP: the address the image answers on: 10.0.2.15 is where QEMU's user network has its
-#   guest (tools/run.sh). This version always has one (IP= is for when it can ask: DHCP).
+# IP: the address the image answers on, built in: then it asks nobody, and has nothing of
+#   DHCP. Without one (the default) it asks a DHCP server for its address (src/dhcp.s).
+# IP6: an IPv6 address it answers on as well (default: none, and no IPv6 in the image).
 # SITE: the folder that is served. P80=redirect: port 80 sends everybody to https://NAME/
 #   (default: it serves the page at /). HSTS=seconds, CACHE=seconds, HEADERS='Name: value':
 #   headers for every file. COMPRESS=0: no file is also packed compressed.
 K15  ?= ../k15
 CERT ?= cert
-IP   ?= 10.0.2.15
+IP   ?=
 SITE ?= www
 P80  ?= page
 HSTS ?=
@@ -76,6 +78,12 @@ export CERT NAME SAN P80 HSTS CACHE HEADERS COMPRESS
 # OURIP: the address as a number, as it is in a packet when loaded little-endian
 OURIP := $(if $(IP),$(or $(shell python3 -c 'import ipaddress; print("0x" + ipaddress.IPv4Address("$(IP)").packed[::-1].hex())' 2>/dev/null),$(error IP=$(IP) is not an IPv4 address)),)
 ASFLAGS += --defsym GEN=1 $(OURIP:%=--defsym OURIP=%)
+# IP6: an IPv6 address for the image as well (nobody is asked for it: a host says which one
+# a machine has). Without it the image has no IPv6 in it. OURIP6: its two halves as they
+# are in a packet when loaded little-endian (IP6A, IP6B).
+IP6  ?=
+OURIP6 := $(if $(IP6),$(or $(shell python3 -c 'import ipaddress; b = ipaddress.IPv6Address("$(IP6)").packed; print("--defsym OURIP6=1 --defsym IP6A=0x%016x --defsym IP6B=0x%016x" % (int.from_bytes(b[:8], "little"), int.from_bytes(b[8:], "little")))' 2>/dev/null),$(error IP6=$(IP6) is not an IPv6 address)),)
+ASFLAGS += $(OURIP6)
 
 N    := $(B)/k15
 GEN  := $(addprefix $(N)/,conf.inc gen.inc ec.inc step.inc regs.inc ca.pem name)
@@ -83,13 +91,16 @@ PACK := $(addprefix $(N)/,site.inc site.bin site.json page80.bin)
 INCS := $(addprefix $(B)/,conf.inc gen.inc site.inc)
 ASIS := $(addprefix $(B)/,site.bin site.json page80.bin ca.pem name)
 ID   := $(CERT)/server.key $(CERT)/server.pem
-$(B)/os.o: $(INCS) $(ASIS) $(B)/ip $(B)/opts
+$(B)/os.o: $(INCS) $(ASIS) $(B)/ip $(B)/ip6 $(B)/opts
 
-# $(B)/ip, opts, names.conf, site.conf change when the address, the options, the names, or
+# $(B)/ip, ip6, opts, names.conf, site.conf change when the addresses, the options, the names, or
 # the site's settings and files (names, sizes, times) do
 $(B)/ip: FORCE
 	@mkdir -p $(B)
 	@printf '%s' '$(IP)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
+$(B)/ip6: FORCE
+	@mkdir -p $(B)
+	@printf '%s' '$(IP6)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
 $(B)/opts: FORCE
 	@mkdir -p $(B)
 	@printf '%s' '$(OPTS)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
@@ -129,13 +140,18 @@ dis: all
 
 # The routines against pyca/cryptography, one by one, in QEMU (test/unit.py; ARGS: which).
 # (The image they are in serves test/www: files of every kind the packer tells apart.)
+# Twice: the smallest image (an address of its own, no IPv6), and the one that has
+# everything (no address: DHCP; and an IPv6 address), where the same must hold and more.
+TESTIP := 10.0.2.15
 test:
-	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www
+	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
 	python3 test/unit.py build-test $(ARGS)
+	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15
+	python3 test/unit.py build-testx $(ARGS)
 
 # Instructions the hot routines take (test/bench.py: QEMU counts them), in the image `make test` makes.
 bench:
-	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www
+	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
 	python3 -B test/bench.py build-test
 
 clean:

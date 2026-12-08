@@ -21,7 +21,7 @@
 // (Documentation/arch/arm64/booting.rst), and the rest of the header lies behind them: data
 // in .text, for the loader (hz only).
 // Takes nothing (x0, the device tree's address, is not used). Gives `setup` what start.s
-// gives it.
+// gives it; the other processors begin at `apstart`.
 .globl _start
 _start: mrs x0, sctlr_el1                // code0
         b 1f                             // code1
@@ -38,21 +38,28 @@ _start: mrs x0, sctlr_el1                // code0
 .else
         tbnz x0, #0, reset               // a fault: the MMU is on
 .endif
+// apstart: where each of the other processors begins, in EL1 with the MMU off and x0 = 1
+// (PSCI's CPU_ON says so: `cpus`), and where the first goes on, with x0 = its SCTLR_EL1,
+// whose bit 0 is clear, and which is left alone up to the MMU (as start.s).
+apstart:
         msr daifset, #15                 // no interrupts
         msr spsel, #0
         adr x10, _start
         msr vbar_el1, x10
-        mov x0, #0x300000
-        msr cpacr_el1, x0                // FPEN: no trap for FP/SIMD
+        mov x1, #0x300000
+        msr cpacr_el1, x1                // FPEN: no trap for FP/SIMD
         and x9, x10, #-0x200000          // x9 = BASE
         add x27, x9, #0x200, lsl #12
         movz x28, #:abs_g1:bssoff
-        add x28, x28, x9
-        add x20, x28, #0x600, lsl #12
-        mov x0, x9                       // The caches, BASE up to the table space: cleaned and
-2:      dc civac, x0                     // invalidated a line (64 bytes: Neoverse N1's) at a
-        add x0, x0, #64                  // time, before anything is written there
-        cmp x0, x20
+        add x28, x28, x9                 // (the first processor's BSS)
+        add x26, x28, #SHARED
+        add x19, x28, #0x800, lsl #12
+        add x20, x19, #0x400, lsl #12
+        tbnz x0, #0, 9f                  // another processor: all is made
+        mov x8, x9                       // The caches, BASE up to the table space: cleaned and
+2:      dc civac, x8                     // invalidated a line (64 bytes: Neoverse N1's) at a
+        add x8, x8, #64                  // time, before anything is written there (on every
+        cmp x8, x20                      // processor: these go to all of them)
         b.lo 2b
         dsb sy
         // The read-only data to the block behind the code's (as start.s).
@@ -64,18 +71,16 @@ _start: mrs x0, sctlr_el1                // code0
         subs x3, x3, #8
         b.hs 1b
         // Zeros from the table space down to BASE, but the data and the code (as start.s).
-        mov x0, x20
-1:      cmp x0, x28
-        csel x0, x27, x0, eq
-        cmp x0, x2
-        csel x0, x10, x0, eq
-        str xzr, [x0, #-8]!
-        cmp x0, x9
+        mov x8, x20
+1:      cmp x8, x28
+        csel x8, x27, x8, eq
+        cmp x8, x2
+        csel x8, x10, x8, eq
+        str xzr, [x8, #-8]!
+        cmp x8, x9
         b.hi 1b
         add sp, x28, #STACK_OFF
         add x25, x28, #FR_OFF
-        add x26, x28, #SHARED
-        add x19, x28, #0x200, lsl #12
         mov x21, #RAMSZ
         add x21, x21, x9
         // The page tables. An entry: 0x701 = a block, accessed, shareable, written; bits 53
@@ -109,21 +114,24 @@ _start: mrs x0, sctlr_el1                // code0
         orr x4, x4, x9
         cmp x9, x21
         b.lo 4b
+        // The MMU, on every processor (another one comes here from `apstart`: as start.s).
+9:      sub x1, x20, #5, lsl #12         // level 0
         msr ttbr0_el1, x1
-        mov x0, #0x4ff                   // attributes: 0 = cached, 1 = a device's (nGnRE)
-        msr mair_el1, x0
-        movz x0, #0x3518                 // 40 bits of address in pages of 4 KiB, the tables read
-        movk x0, #0x8080, lsl #16        // through the cache; no walks from TTBR1_EL1
-        movk x0, #2, lsl #32             // (EPD1); physical addresses of 40 bits
-        msr tcr_el1, x0
+        mov x2, #0x4ff                   // attributes: 0 = cached, 1 = a device's (nGnRE)
+        msr mair_el1, x2
+        movz x2, #0x3518                 // 40 bits of address in pages of 4 KiB, the tables read
+        movk x2, #0x8080, lsl #16        // through the cache; no walks from TTBR1_EL1
+        movk x2, #2, lsl #32             // (EPD1); physical addresses of 40 bits
+        msr tcr_el1, x2
         tlbi vmalle1                     // (nothing of the kernel before us in the TLB, nor
         ic iallu                         // in the instruction cache)
         dsb sy
         isb
-        mov x0, #0x1835                  // M, C, I and WXN on; A and SA off (as start.s)
-        movk x0, #0x30cd, lsl #16
-        msr sctlr_el1, x0
+        mov x2, #0x1835                  // M, C, I and WXN on; A and SA off (as start.s)
+        movk x2, #0x30cd, lsl #16
+        msr sctlr_el1, x2
         isb
+        tbnz x0, #0, apgo                // another processor: on to its own memory (poll.s)
 .ifdef DEBUG
         dbg '\n'
         b shaconst                       // (debug.s's code lies between)

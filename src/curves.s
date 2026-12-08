@@ -55,8 +55,7 @@ xdh:    mov x16, x30
         mov w22, #254                    // ladder, from the top bit down. Its two points, X Y
 1:      lsr w6, w22, #3                  // and Z T, change places when a bit differs from the
                                          // one before it (bit 255 is 0, and so is bit 0: no
-                                         // change after the last). (One processor: the card's
-                                         // own ring holds what comes meanwhile; no `bdrain`.)
+                                         // change after the last).
         ldrh w6, [x20, x6]               // (the byte the bit is in, and the next)
         eor w6, w6, w6, lsr #1
         and w7, w22, #7
@@ -76,7 +75,10 @@ xdh:    mov x16, x30
         tbnz x7, #6, 3b                  // (X Y are the upper half of 128 bytes at a multiple of that)
         add x19, x27, #X_STEP25519 - robase
         bl vm
-        subs w22, w22, #1
+        tst w22, #63                     // (Every 64 steps the card is seen to: this takes
+        b.ne 4f                          // long, and its own ring is small.)
+        bl bdrain
+4:      subs w22, w22, #1
         b.pl 1b
         bl vm                            // XPRE (behind STEP25519): T0 = the denominators' product,
         bl inv
@@ -129,8 +131,8 @@ sign:   mov x16, x30
         ext v0.16b, v0.16b, v0.16b, #8
         ext v1.16b, v1.16b, v1.16b, #8
         stp q1, q0, [x21, #V_C]
-1:      ldr w23, [x28, #POOLN]
-        adr x30, 1b                      // (`stock` returns to look again)
+0:      ldr w23, [x28, #POOLN]
+        adr x30, 0b                      // (`stock` returns to look again)
         cbz w23, stock
         sub w23, w23, #1
         str w23, [x28, #POOLN]
@@ -156,19 +158,28 @@ sign:   mov x16, x30
 // proves nothing. The first is compared with zero, which is what a generator stuck there
 // would say.)
 rand:
-.if HZ
-        vdraw                            // (vpci.s: virtio-rng's buffer)
-.elseif VIRT
+.if VIRT && !HZ
         mrs x4, s3_3_c2_c4_0             // RNDR (eq: it has none just now)
         b.eq rand
 .else
-        li w5, RNG200                    // (one processor: with more of them, its FIFO
-2:      ldr w6, [x5, #0x24]              // would need a lock: RNGL) RNG_FIFO_COUNT: until it
+        add x5, x26, #RNGL               // One generator for all the processors: it is ours
+1:      ldaxr w6, [x5]                   // for a draw (RNGL: taken and given back as TXLOCK
+        cbnz w6, 1b                      // is, `txbuf`: what the one before us took is gone
+        stlxr w6, w26, [x5]              // when we look, and no two get the same bits, which
+        cbnz w6, 1b                      // as nonces would give the key away)
+  .if HZ
+        vdraw                            // (vpci.s: virtio-rng's buffer)
+  .else
+        li w5, RNG200
+2:      ldr w6, [x5, #0x24]              // RNG_FIFO_COUNT: until it
         tst w6, #0xfe                    // holds two words (its low 8 bits are the count),
         b.eq 2b
         ldr w4, [x5, #0x20]              // RNG_FIFO_DATA: which a read takes out; the two
         ldr w6, [x5, #0x20]              // are a draw
         bfi x4, x6, #32, #32
+  .endif
+        add x5, x26, #RNGL
+        stlr wzr, [x5]
 .endif
         ldr x5, [x28, #RLAST]
         cmp x4, x5
@@ -192,6 +203,7 @@ rand:
 // are.
 stock:  mov x16, x30
         bl ecin
+        bl bdrain                        // (a step takes long: the card is seen to before each)
         add x23, x28, #POOL
         add x20, x28, #FN256
         ldr w22, [x28, #POOLFILL]

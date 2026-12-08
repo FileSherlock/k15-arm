@@ -5,8 +5,8 @@
 // os.asm's `shaconst`).
 
 // (What is stored here as a pair lies in os.s as a pair; a TLS bucket is 2 KiB.)
-.if (S_ES - S_EH - 32) | (TMF - OOBASE - 8) | (HSP - TMT - 8) | (CNTDIV - TQB - 8) | (BUCKET * TSLOT - 2048)
-  .error "setup.s takes S_EH | S_ES, OOBASE | TMF, TMT | HSP, TQB | CNTDIV for neighbours, a TLS bucket for 2 KiB"
+.if (S_ES - S_EH - 32) | (TMF - OOBASE - 8) | (HSP - TMT - 8) | (MYRING - TQB - 8) | (BUCKET * TSLOT - 2048) | (MAXCPU - 4)
+  .error "setup.s takes S_EH | S_ES, OOBASE | TMF, TMT | HSP, TQB | MYRING for neighbours, a TLS bucket for 2 KiB, MAXCPU for 4"
 .endif
 .if (KT & 0x7ff) ^ 0x400
   .error "shaconst ends where bit 10 of its pointer turns 0: KT is to be 0x400 mod 0x800"
@@ -57,7 +57,7 @@ setup:  bl sboxinit                      // AES's S-box (v16-v31),
         // falls through
 
 // tables: the table space, from x20 up to x21 (2 MiB aligned, 2 MiB at least, not zeroed),
-// divided as k15 divides it for one processor, and zeroed: all that is in it starts as zero.
+// divided as k15 divides it, and zeroed: all that is in it starts as zero.
 //   HSP     n handshake buffers of 1 << HS_SHIFT bytes: n the largest power of two that
 //           the space holds 2^17 bytes for each of (so they get 1/32 of it or less, if
 //           HS_SHIFT is 12), below 2^15 (as C_HS, a word, needs: the space lies below
@@ -65,7 +65,10 @@ setup:  bl sboxinit                      // AES's S-box (v16-v31),
 //   OOBASE  n places of 2 KiB for early segments
 //   TMF     4 n SYNs of late, 128 bytes each; TMMASK = 4 n - 1
 //   TMT     the times they came, a dword each
-//   TQB     a queue of 4 n connections that wait for an ack, 64 bytes each
+//   TQB     a queue of 4 n connections that wait for an ack, 64 bytes each, and
+//   MYRING  behind it a ring of n frames of 2 KiB, with 2 KiB in front that say how far it
+//           is (`drain`): both MAXCPU times, RSTEP apart: these are the first processor's,
+//           and each of the others has its own (`apgo`)
 //   TT      the TLS connections: 1/2^TSHARE of what is left, in buckets of BUCKET slots
 //   PT      the connections to port 80: the rest
 // With them the clock's divisor: CNTDIV = CNTFRQ_EL0 / 2048. Clobbers x0-x3, x20.
@@ -93,8 +96,14 @@ tables: sub x1, x21, x20                 // x2 = 4 n: the space's top bit >> 15 
         add x1, x1, x2, lsl #2
         mrs x0, cntfrq_el0
         lsr x0, x0, #11
-        stp x1, x0, [x28, #TQB]          // (and CNTDIV)
-        add x0, x1, x2, lsl #6           // x0 = where the tables start. What they have:
+        str x0, [x28, #CNTDIV]
+        add x0, x1, x2, lsl #6
+        stp x1, x0, [x28, #TQB]          // (and MYRING)
+        add x3, x2, x2, lsl #3           // RSTEP = 4 n * 64 + (n + 1) * 2048
+        lsl x3, x3, #6
+        add x3, x3, #2048
+        str w3, [x28, #RSTEP]
+        add x0, x1, x3, lsl #2           // x0 = where the tables start. What they have:
         sub x1, x21, x0
         lsr x1, x1, #TSHARE + 11         // for TLS a share of that memory, in buckets (of
         cap                              // BUCKET * TSLOT = 2048 bytes),
@@ -114,8 +123,7 @@ tables: sub x1, x21, x20                 // x2 = 4 n: the space's top bit >> 15 
 .endif
 .ifndef OURIP
         bl clock                         // (no address yet: it is time to ask for one, `dhask`)
-        ldr w0, [x28, #TNOW]
-        str w0, [x26, #DHT]
+        str w4, [x26, #DHT]
 .endif
 .ifdef LIFE
         bl clock                         // (make LIFE=n: when we booted)
@@ -147,4 +155,4 @@ secrets:
 .if TEST
         ret x23
 .endif
-        b poll
+        b cpus                           // (the other processors; then `poll`)
