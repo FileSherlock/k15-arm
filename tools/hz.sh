@@ -43,7 +43,7 @@ deploy() {
 wait443() {
     n=0
     until python3 -c "import socket,sys; socket.create_connection(('$HZ', 443), 2).close()" 2>/dev/null; do
-        n=$((n + 2)); [ $n -ge 90 ] && { echo "$HZ:443 does not answer"; exit 1; }
+        n=$((n + 2)); [ $n -ge 90 ] && { echo "$HZ:443 does not answer (hcloud server reset, and deploy again)"; exit 1; }
         sleep 2
     done
     echo "$HZ:443 answers"

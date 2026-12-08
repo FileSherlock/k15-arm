@@ -64,7 +64,10 @@ enable_uart=1
 On Hetzner Cloud: a CAX server (ARM64) with Debian and your SSH key for root.
 `HZ=<its IPv4> tools/hz.sh` builds the image for that address, starts it from Debian by
 kexec and checks it (`IP=` in front: it asks Hetzner's DHCP server instead; `IP6=<one of the
-server's /64>`: IPv6 as well); `hcloud server reset <name>` brings Debian back.
+server's /64>`: IPv6 as well); `hcloud server reset <name>` brings Debian back. (Of some
+70 starts by kexec on one day, one never answered: a core busy and nothing else, and
+whether it was Linux or the image is not known. `hz.sh` says so after 90 seconds; a reset
+and a new start bring it back.)
 `tools/hzload.sh` asks it from a second server in the same location, and `tools/armfree.py`
 says whether Hetzner (or Oracle) has an ARM server to give at all.
 
@@ -94,4 +97,5 @@ one of the x86 servers, 15 seconds each; four cores):
 
 With TSO a megabyte is 23 frames for the card instead of 744, and what is left is sealing
 it: AES-GCM without the CPU's AES instructions, 20 instructions a byte, about 82 MB/s a
-core. The rates of the first table are the same with and without it.
+core. (The line is not the limit: Debian on the same server sends 9 Gbit/s on one
+connection, 15 on four.) The rates of the first table are the same with and without it.
