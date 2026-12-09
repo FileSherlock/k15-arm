@@ -12,7 +12,7 @@ not one frame may be longer (an image built with NOTSO=1). A card that cuts only
 the two (QEMU='-global virtio-net-device.host_tso6=off' for tap.sh) fails the other's line.
 
 The file must be many segments long: k15's test site has such
-    python3 -B ../k15/tools/mksite.py build-virt/www 1 && make PLAT=virt B=build-virt SITE=build-virt/www
+    python3 -B ../k15/tools/mksite.py build-virt/www 1 && make SITE=build-virt/www
 Environment: B (the image's build directory: tap.sh's), TAP (the interface, k2t), T (seconds
 to wait for an answer, default 20), GET (another path than the largest file's).
 """

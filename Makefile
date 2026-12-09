@@ -1,7 +1,8 @@
-# k15-arm: PLAT=rpi4 (default), virt, or hz (a Hetzner Cloud ARM64 server: QEMU's virt
-# under KVM, EL1, virtio over PCI; tools/hz.sh). V=1 shows per-routine byte sizes.
-PLAT ?= rpi4
-B    ?= $(if $(filter hz,$(PLAT)),build-hz,build)
+# k15-arm: PLAT=virt (default: QEMU -M virt), hz (an ARM64 cloud server such as Hetzner CAX:
+# QEMU's virt under KVM, EL1, virtio over PCI, UEFI or kexec; tools/hz.sh), or rpi4
+# (Raspberry Pi 4, BCM2711: untested on hardware). V=1 shows per-routine byte sizes.
+PLAT ?= virt
+B    ?= $(if $(filter hz,$(PLAT)),build-hz,$(if $(filter virt,$(PLAT)),build-virt,build))
 T    := toolchain/usr
 export LD_LIBRARY_PATH := $(CURDIR)/$(T)/lib/x86_64-linux-gnu
 # (toolchain/usr: binutils unpacked here; otherwise the system's aarch64-linux-gnu-*)
@@ -22,6 +23,18 @@ ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
 # a processor has 2^n frames for it to cut (3); KEYLIFE, WIN, DHMAX: see os.s. (Said to make, not found in the
 # environment; $(B)/opts changes when they do, or when PLAT or TEST does: a directory's image is made anew.)
 OPTS := $(strip $(foreach v,CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX,$(if $(filter command line,$(origin $(v))),--defsym $(v)=$($(v)))))
+# CRYPTO=1: AES, GHASH and SHA-256 by the instructions of ARMv8's Cryptography Extension (aese, the 64-bit pmull,
+# sha256h: src/aesgcm.s, sha.s), and nothing of the S-box and the tables they replace. PLAT=hz has it unless
+# CRYPTO=0 is said (a Neoverse-N1 has them), virt only if CRYPTO=1 is. No image for a Pi 4: its cores have none of
+# them (`make test CRYPTO=1`, which says PLAT to the makes it starts, is every test image with it but the Pi's two).
+ifneq ($(filter-out 0,$(if $(filter command line,$(origin CRYPTO)),$(CRYPTO),$(if $(filter hz,$(PLAT)),1,0))),)
+ifeq ($(filter virt hz,$(PLAT)),)
+ifneq ($(filter-out test bench clean,$(or $(MAKECMDGOALS),all)),)
+$(error CRYPTO=1: a Raspberry Pi 4 has no AES, PMULL or SHA2 instructions (PLAT=virt or hz))
+endif
+endif
+OPTS := $(strip $(OPTS) --defsym CRYPTO=1)
+endif
 ASFLAGS += $(OPTS)
 
 all: $(B)/kernel8.img
@@ -146,9 +159,15 @@ dis: all
 # everything (no address: DHCP; and an IPv6 address), where the same must hold and more.
 # Those two are for a card that cuts frames into segments (TSO). The Pi's is none, so the
 # groups whose code is another without it run in two images more, built with NOTSO=1.
+# And two with CRYPTO=1 (QEMU's Cortex-A72 has the instructions): everything in the smallest
+# image, and in the one that has everything the groups that reach AES or SHA-256.
+# The Pi's own card (src/genet.s) has one group, genet, and that runs in two images made for
+# the Pi, the smallest and the one with everything: its registers are RAM there (plat.inc).
 TESTIP := 10.0.2.15
 NOTSOG := virtio seg send tcp tcpnet ip6
+CRYPTOG := sha setup aes tls send request conn timer tcp tcpnet ip6 ring pair
 test:
+ifneq ($(filter-out genet,$(or $(ARGS),all)),)
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
 	python3 test/unit.py build-test $(ARGS)
 	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15
@@ -157,11 +176,25 @@ test:
 	python3 test/unit.py build-testn $(or $(ARGS),$(NOTSOG))
 	@$(MAKE) --no-print-directory B=build-testnx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15 NOTSO=1
 	python3 test/unit.py build-testnx $(or $(ARGS),$(NOTSOG))
+	@$(MAKE) --no-print-directory B=build-testc PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) CRYPTO=1
+	python3 test/unit.py build-testc $(ARGS)
+	@$(MAKE) --no-print-directory B=build-testcx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15 CRYPTO=1
+	python3 test/unit.py build-testcx $(or $(ARGS),$(CRYPTOG))
+endif
+ifneq ($(filter genet,$(or $(ARGS),genet)),)
+	@$(MAKE) --no-print-directory B=build-testg PLAT=rpi4 TEST=1 SITE=test/www IP=$(TESTIP) CRYPTO=0
+	python3 test/unit.py build-testg genet
+	@$(MAKE) --no-print-directory B=build-testgx PLAT=rpi4 TEST=1 SITE=test/www IP= IP6=fd00:15::15 CRYPTO=0
+	python3 test/unit.py build-testgx genet
+endif
 
-# Instructions the hot routines take (test/bench.py: QEMU counts them), in the image `make test` makes.
+# Instructions the hot routines take (test/bench.py: QEMU counts them), in the image `make test` makes,
+# and in the one it makes with CRYPTO=1.
 bench:
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
 	python3 -B test/bench.py build-test
+	@$(MAKE) --no-print-directory B=build-testc PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) CRYPTO=1
+	python3 -B test/bench.py build-testc
 
 clean:
 	rm -rf build*

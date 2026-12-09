@@ -1,4 +1,4 @@
-// os.s: bare-metal AArch64 HTTPS OS for Raspberry Pi 4 (port of ../k15/src/os.asm).
+// os.s: bare-metal AArch64 HTTPS OS (port of ../k15/src/os.asm).
 // One compilation unit: shared equates, subsystem includes in image order, then read-only
 // constants behind `codend` (moved to a 2 MiB boundary at boot; .text holds instructions only).
 //
@@ -16,6 +16,7 @@
 //   x19-x23: kept by every routine (one that uses them saves and restores them).
 //   x30: a routine that calls saves it (the stack, or a register its callees keep).
 //   v16-v31: the AES S-box (`sboxinit`), loaded at boot and never changed: nobody's scratch.
+//            (make CRYPTO=1: there is none, and nobody uses them but `shablk`: v16.)
 //   sp: 16-aligned at calls; SCTLR_EL2.SA = 0 (`shablk` walks it in steps of 4).
 //   Results in flags are said as ARM conditions (eq/ne, cs/cc), not as x86's CF and ZF.
 //   Where a routine has the interface of its x86 original, the registers are:
@@ -62,7 +63,7 @@
 .equ P_LEN,   -16               // in front of a frame, in FR or in a ring's place: dword, its length
                                 // (bits 16 up: which time `tidle` answers a SYN again)
 .equ P_WIN,   48                // client window (wire halfword)
-.equ P_MORE,  52                // 1: data to acknowledge now
+.equ P_MORE,  52                // (0: `tcp` clears it with P_EV, and nobody asks)
 .equ P_EV,    53                // response events (`tcp.tx`):
 .equ E_ACK,   1
 .equ E_RTO,   2
@@ -72,7 +73,7 @@
 
 // --- Shared cross-processor offsets (relative to x26) ---
 .equ MAXCPU,  4
-.equ TXLOCK,  0x00              // dword: held from `txbuf` to `txgo`
+.equ TXLOCK,  0x00              // dword: held from `txbuf` to `txgo` (virtio); the Pi: inside `txgo`
                                 // (0x04: free)
 .equ MYIP,    0x08              // dword: DHCP IPv4 address (0: none yet)
 .equ DHA,     0x0c              // dword: requested IPv4 address (0: any; behind MYIP: dhcp.s)
@@ -91,7 +92,7 @@
 .equ CPUN,     0x00             // dword: processor index (0..3)
 .equ HSNEXT,   0x04             // dword: handshake buffers scanned (`hsnew`)
 .equ NOW,      0x08             // byte:  time in 64 s units (C_AGE)
-.equ TXK,      0x09             // byte:  1 = queued frames need kick
+                                // (0x09: free)
 .equ SUITE,    0x0c             // dword: 0 if ClientHello offers 13 01, else -1
 .equ TT,       0x10             // 16B:   TLS connection table (qword addr, qword buckets)
 .equ PT,       0x20             // 16B:   port 80 table (qword addr, qword buckets)
@@ -102,15 +103,15 @@
 .equ TMF,      0x50             // qword: recent SYNs frames (`tnote`)
 .equ TMT,      0x58             // qword: recent SYNs times (`tnote`)
 .equ HSP,      0x60             // qword: handshake buffers (`hsnew`): the table space's start (`tables`)
-.equ CNTDIV,   0x68             // qword: CNTFRQ_EL0 >> 11 (ticks per 1/2048 s)
+.equ POOLN,    0x68             // dword: remaining ECDSA nonces in pool
+.equ POOLFILL, 0x6c             // dword: nonce fill progress (128 * count)
 .equ TXBLOB,   0x70             // qword: current response pointer (`geom`)
 .equ SEGP,     0x78             // qword: current segment data start
 .equ TQB,      0x80             // qword: RTO waiting queue (`tarm`)
 .equ MYRING,   0x88             // qword: this processor's ring of frames (`rput`, `ringn`; behind TQB: `apgo`)
 .equ HSMASK,   0x90             // dword: n - 1 handshake/ring mask; and a dword that stays zero: behind
                                 //        MYRING the two are a qword (`ringn`, `rput`)
-.equ POOLN,    0x98             // dword: remaining ECDSA nonces in pool
-.equ POOLFILL, 0x9c             // dword: nonce fill progress (128 * count)
+.equ CNTDIV,   0x98             // qword: CNTFRQ_EL0 >> 11 (ticks per 1/2048 s; behind HSMASK: `tables`)
 .equ BORN,     0xa0             // dword: boot tick
 .equ THAND,    0xa4             // dword: recent-SYN sweep cursor (`tidle`)
 .equ TMMASK,   0xa8             // dword: recent-SYN / timer queue mask (THAND | TMMASK | TNOW: timer.s)
@@ -126,6 +127,7 @@
 .equ TQH,      0xd0             // dword: RTO queue head
 .equ TQT,      0xd4             // dword: RTO queue tail
 .equ BIGN,     0xd8             // dword: which of its frames for the card to cut is next, << 16 (TSO: `sendrun`)
+.equ TXK,      0xdc             // dword: not 0 = queued frames need kick (virtio.s, vpci.s)
 
 // SHA-256 state within reach of `ldp w` (< 256) and `ldp q` (< 1024) off x28.
 .equ SH,       0x00e0           // 32B:  SHA-256 working state (words in swapped pairs: `shablk`)
@@ -150,7 +152,7 @@
 .equ F_SC,     0                // a field (`ecinit`): 32B its scalar (`comb`),
 .equ F_M,      32               //       32B M (behind the scalar: `inv`),
 .equ F_INV,    64               //       8B  -1/M mod 2^64 (0: 2^255 - 19)
-.equ FSIZE,    96
+.equ FSIZE,    96               //       (and 24B that stay 0: `fmul` reads them)
 .equ FP256,    0x0a00           // 96B:  field P-256 p (behind REGS: `stock`)
 .equ FN256,    FP256 + FSIZE    // 96B:  field P-256 n
 .equ F25519,   FN256 + FSIZE    // 96B:  field 2^255 - 19
@@ -159,6 +161,7 @@
 .equ E,        F25519 + F_SC    // 32B:  X25519 ephemeral secret
 .equ KT,       0x0c00           // 256B: SHA-256 K[0..63] (computed at boot; 256-aligned)
 .equ SBOX,     0x0d00           // 256B: the AES S-box (computed at boot, then in v16-v31)
+.equ WS,       SBOX             // 256B: CRYPTO, in its place: a block's 64 words of SHA-256 (behind KT: `shablk`)
 .equ NST,      0x0e00           // 128B: NIC driver state
 .equ MAC,      NST + 8          // 6B:   our MAC address
 // virtio.s (PLAT=virt): the rest of NST, and what a queue's megabyte holds.
@@ -183,12 +186,18 @@
 .endif                          //       an image without IPv6: not 0: it cuts)
 .equ DBG,      0x0e80           // 32B:  optional debug counters
 .equ ZERO,     0x0ee0           // 32B:  zeros, never written: the last 16 a round key of 0 (`aess`)
+.ifdef CRYPTO                   // (make CRYPTO=1: `aesr` wants its keys to begin 16 bytes below a multiple of 256.
+.equ HKS,      0x05f0           // They lie where GX, RK and GT are without it: the three it has no use for.)
+.equ RK,       0x06f0
+.else
 .if (RK + 176) & 0x1ff != 0x100 || (HKS + 176) & 0x1ff != 0x100 || (ZERO + 32) & 0x1ff != 0x100 || GT & 0x1ff != 0x100
   .error "RK, HKS and ZERO end at an odd multiple of 256, GT starts at one (aesgcm.s)"
+.endif
 .endif
 .equ SHARED,   0x0f00           // 64B:  what the processors share (x26), in the first one's BSS
 
 // Page-aligned buffers: `add x, x28, #(OFF >> 12), lsl #12` is one instruction.
+.equ TXF,      0x02000          // 2 KiB: the Pi's: where this processor builds a frame to send (genet.s: `txbuf`)
 .equ FR_OFF,   0x04000          // 2 KiB: this processor's FR buffer (x25)
 .equ RXLEN,    FR_OFF + P_LEN   // dword: the length of the frame in FR, where a frame has it: in front
 .equ STACK_OFF,0x10000          // stack top (grows down toward 0x05000)
@@ -321,11 +330,17 @@
 .balign 8
 .globl robase
 robase:
-SR:     .byte 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11      // AES ShiftRows, for `tbl` (`aesr`),
-        .byte 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12      // and each column's bytes one further on
+.ifndef CRYPTO                  // (CRYPTO: `aese` shifts the rows)
+SR:     .byte 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11      // AES ShiftRows, for `tbl` (`aesr`)
+.endif
+IPH:    .word 0x00450008, 0x06400040    // what every IPv4 frame of ours has (`tcp_seg`; near robase: `ldp`)
 .ifdef OURIP6
 IP6:    .quad IP6A, IP6B                // our IPv6 address (make IP6=...), as it is in a packet
 .endif
+CVH:    .quad 0xf8000303fc00000f        // tls.s: what a CertificateVerify begins with, less its lengths
+HEAD:   .ascii "\0\0\0HEAD GET "         // request.s: the methods we answer (a pair of qwords with FNV's first),
+FNV:    .word 0xb347da67, 0x01000193    // the hash of a path: where it starts, and the prime;
+Q0:     .ascii ";q=0"                   // and what says of an encoding that the client does not want it
 
 L_DER:  .byte 32, 7;  .ascii "derived"
 L_SHTS: .byte 32, 12; .ascii "s hs traffic"
@@ -537,3 +552,6 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
 .include "sha.s"
 .include "curves.s"
 .include "aesgcm.s"
+.if HZ
+.include "efi.s"                // (PLAT=hz: the way in from UEFI firmware; behind the image's first page)
+.endif

@@ -18,6 +18,7 @@ def sym(n):
     return a if k in "aA" else a + LOAD
 def bss(n, off=0): return BSS + sym(n) + off
 def ro(n): return sym(n)
+CRYPTO = "CRYPTO" in SYM                 # the image is for a processor with AES, PMULL and SHA2 instructions (make CRYPTO=1)
 
 class Run:
     """A list of calls, run in one QEMU; `data` puts bytes in memory and says where."""
@@ -73,8 +74,27 @@ class Run:
                 if bad <= 3: print("FAIL %s\n  got  %s\n  want %s" % (name, got.hex(), bytes(want).hex()))
         return bad
 
+def steady(calls):
+    """calls: (routine, its arguments, what x19 points at), run one after the other in a QEMU
+    that counts instructions (-icount: with -cpu max the counter `tcnt` reads goes by them);
+    an argument that is bytes is their address. How many of the routines took more of them in
+    one call than in another: what a routine is given must not show in how long it takes."""
+    r, cnt = Run(), {}
+    for n, x, s in calls:
+        a = r.call("tcnt")
+        r.call(n, *(v if isinstance(v, int) else r.data(v) for v in x), s={19: r.data(s)})
+        cnt.setdefault(n, []).append((a, r.call("tcnt")))
+    bad = r.run(cpu="max", more=("-icount", "shift=0"))
+    for n, l in cnt.items():
+        took = {r.res[b][0] - r.res[a][0] for a, b in l}
+        if len(took) != 1:
+            bad += 1
+            print("FAIL %s: how long it takes depends on what it is given:" % n, sorted(took))
+    return bad
+
 def test_sha():
-    """shaconst's tables; sha256, hmac, expand, keys against hashlib."""
+    """shaconst's tables; sha256, hmac, expand, keys against hashlib, and as many instructions
+    whatever they are given."""
     r = Run()
     P = [p for p in range(2, 312) if all(p % d for d in range(2, p))]
     def frac(p, e):                      # floor(frac(p^(1/e)) * 2^32), exactly
@@ -84,7 +104,7 @@ def test_sha():
         return y & 0xffffffff
     r.call("tnop", dump=(bss("KT"), 256), want=struct.pack("<64I", *[frac(p, 3) for p in P]), name="KT")
     h = [frac(p, 2) for p in P[:8]]
-    r.call("tnop", dump=(bss("HT"), 32), want=struct.pack("<8I", *[h[i ^ 1] for i in range(8)]), name="HT")
+    r.call("tnop", dump=(bss("HT"), 32), want=struct.pack("<8I", *[h[i ^ (not CRYPTO)] for i in range(8)]), name="HT")
     out = r.space(64)
     for n in list(range(0, 130)) + [191, 192, 247, 248, 1000, 4097]:
         m = os.urandom(n)
@@ -117,7 +137,9 @@ def test_sha():
         if r.res[i][0] != end:
             bad += 1
             print("FAIL copy %d: x0 = %x for %x" % (n, r.res[i][0], end))
-    return bad
+    ms = [bytes(200), b"\xff" * 200] + [os.urandom(200) for _ in range(6)]      # (zeros, ones, anything)
+    return bad + steady([c for m in ms for c in (("sha256", (bytes(32), m, 200), b""), ("hmac", (bytes(32), m, 55), m[64:96]),
+                                                  ("keys", (bytes(64),), m[:32]))])
 
 def test_setup():
     """`tables`: the table space divided as k15's start.asm divides it for one processor (the
@@ -146,7 +168,7 @@ def test_setup():
         v["PT+8"] = min((rest - (v["TT+8"] << 11)) // (BUCKET * PSLOT), CAP)
         return v
     def at(name): return sym(name[:-2]) + 8 if name.endswith("+8") else sym(name)
-    def fmt(name): return "<I" if name.endswith("MASK") or name == "RSTEP" else "<Q"
+    def fmt(name): return "<I" if name in ("TMMASK", "RSTEP") else "<Q"   # (HSMASK: `tables` writes the zeros behind it too)
     def put(img, v):
         for name, x in v.items(): struct.pack_into(fmt(name), img, at(name), x)
     r, MiB, PAT, cases = Run(), 1 << 20, 0x5a5a5a5aa5a5a5a5, []
@@ -207,8 +229,9 @@ def test_setup():
     return bad
 
 def test_aes():
-    """sboxinit's table; the key schedule and the cipher (FIPS-197, random keys, round keys of
-    our own); seal and open against AESGCM, and what open must refuse."""
+    """sboxinit's table (an image without CRYPTO); the key schedule and the cipher (FIPS-197,
+    random keys, round keys of our own); seal and open against AESGCM, what open must refuse,
+    and as many instructions whatever they are given."""
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     r = Run()
@@ -222,7 +245,7 @@ def test_aes():
     inv = [0] + [next(b for b in range(1, 256) if mul(a, b) == 1) for a in range(1, 256)]
     S = bytes(q ^ rol(q, 1) ^ rol(q, 2) ^ rol(q, 3) ^ rol(q, 4) ^ 0x63 for q in inv)
     assert S[:4].hex() == "637c777b" and S[0x53] == 0xed
-    r.call("tnop", dump=(bss("SBOX"), 256), want=S, name="SBOX")
+    if not CRYPTO: r.call("tnop", dump=(bss("SBOX"), 256), want=S, name="SBOX")    # (CRYPTO: it is in `aese`)
 
     def schedule(key):                   # FIPS-197, 5.2
         w = [key[i:i + 4] for i in range(0, 16, 4)]
@@ -316,7 +339,13 @@ def test_aes():
         if x0 != end or good is not None and (fl & 5) != (1 if good else 4):  # vs / vc and eq
             bad += 1
             print("FAIL %s: x0 = %x for %x, flags %x" % (name, x0, end, fl))
-    return bad
+    calls = []                           # as many instructions whatever the key, the iv and the bytes are
+    for i in range(8):                   # (zeros, ones, anything), and whether the tag is the record's or not
+        kiv, pt = (bytes([255 * i]) * 44, bytes([255 * i]) * 1000) if i < 2 else (os.urandom(44), os.urandom(1000))
+        body = record(kiv, i, pt, 23)[5:]
+        if i & 1: body = body[:-1] + bytes([body[-1] ^ 0x80])
+        calls += [("seal", (bytes(1100), pt + bytes(32), 1000, i, 23), kiv), ("open", (bytes(1100), body, 1001, i), kiv)]
+    return bad + steady(calls)
 
 def k15ec():
     """k15's tools/ec.py: the curves' formulas and a model of the arithmetic."""
@@ -3398,6 +3427,413 @@ def test_pair():
     if r.res[i][0]: fail("%d times `hold` and the slot did not agree on whose it is" % r.res[i][0])
     if taker + owner != rounds or min(taker, owner) < rounds // 100: fail("the test's own: one of the two hardly ever won")
     return bad
+
+def test_genet():
+    """genet.s, the Pi's card, in an image made for it (make test: build-testg), on a machine
+    that has no such card: its registers are RAM there (plat.inc), and the card is this test,
+    which writes what a GENET would have written before a call and reads what it would see
+    after; or, where it must do something by itself, the second processor (test/drv.s:
+    tgcard). Nothing here has seen a real one: the layout is Linux's bcmgenet.h and U-Boot's
+    bcmgenet.c, as genet.s has it.
+    `drain`: the frames the card has put in (RDMA's producer index ahead of our consumer
+    index, 16 bits of each: what is above them in the card's is its count of discards) go to
+    the rings (`rput`: whose, as in test_ring), from the buffers their descriptors name, less
+    the two bytes the card puts in front, with the length the descriptor says less those two;
+    one with an error bit, or longer than 1518, or shorter than its two bytes goes nowhere, one
+    of 1515 to 1518 is cut to 1514; every other bit of the descriptor is nobody's business. Each
+    buffer is the card's again: the consumer index moves past it. The descriptor is the
+    index's low 8 bits: round 255 and round 0xffff, where the register gets 0x10000 from us
+    (a card may keep 16 bits of that, or all: both go on right). All 256 at once.
+    `txbuf`, `txgo`: `txbuf` says TXF, 2 KiB of the processor's own, and takes no lock. `txgo`
+    copies the frame that was built there into the card's buffer of our producer index's low
+    8 bits, which is where start.s and `nicinit` have it: in the second 512 KiB of the block
+    8 MiB behind the first processor's BSS, and that BSS is the one x26 is in (at its first
+    byte, as in every test here; or SHARED into it, as after a real start: tx26). What the
+    descriptor says of its buffer is not asked: whatever is there (the buffer, 0, anything;
+    another place in memory, where then nothing goes) is there afterwards. In the buffer: the
+    frame's bytes, and of what lay behind them at TXF no more than up to the next multiple
+    of 16; nothing else in the block changes. Frames of 1 to 1536 bytes, 60 and 1514 and
+    every remainder of 16 among them. The descriptor says the length, QTAG 0x3f, SOP, EOP
+    and CRC, the index is one more, and the lock is free; x0-x6 and x20-x22 as they were,
+    x19 what `txbuf` says. Round the ring and round the index, as above.
+    `gtab`: GTAB is the registers and values of U-Boot's bcmgenet.c in its order (the test
+    has them from there), and after each of its two tables the registers have what was
+    written last, and no other word of the card's 24 KiB has changed.
+    With the card at work on the second processor: `mdio` writes its command, then that with
+    START_BUSY, and returns what the PHY said once that bit is off. 300 frames through
+    `txbuf` and `txgo` as a caller has them (tsend: every register kept, both ways), into a
+    ring that is all but full, and five times full: then the one that waits gives the lock
+    up (the card takes it, and keeps it for a while), sees to a frame that comes in
+    meanwhile (`bdrain`: the card waits for that), and goes on when the card has sent 1, 2,
+    255 or 256 frames; the card finds each frame whole in its buffer when its turn comes.
+    The first of the 300 while the lock is another's, with room in the ring: `txgo` waits
+    (a frame that comes in then is taken out, which only one that waits does), and has put
+    nothing in when the lock is given back.
+    Two processors at once, each with 120 frames built in memory of its own (tgtwo): every
+    frame is in the ring once and whole, each processor's in its order.
+    `nicinit` as a whole, eight times, with the second processor as the PHY, and as the
+    firmware every other time (its mailbox full at first, where a message would be lost;
+    then empty; then with an answer to something else; our address is in the message only
+    with the answer to it: `nicinit` waits each time): its message and where it says that
+    is; MAC; every one of the card's registers afterwards (GTAB's, the two counts of ours
+    set to the card's, our address, all 512 descriptors with the buffers they name, the
+    MAC's side of RGMII, and the speed, for each of the eight things a PHY may say was
+    agreed); what it asked and told the PHY, in order (the clock delays as Linux sets them
+    for "rgmii-rxid", the link's state until it is up and negotiated); x19 512 KiB on,
+    x20-x22 as they were. The last one's block is where a real start has it, and a frame
+    after it, with x26 as that start has it, is in the buffer `nicinit`'s descriptor names."""
+    r, bad, checks = Run(), 0, []
+    def fail(what):
+        nonlocal bad
+        bad += 1; print("FAIL genet:", what)
+    G = sym("GENET")
+    RD, TD = G + sym("RDMA"), G + sym("TDMA")
+    RP, RC = RD + sym("DMA_PROD_INDEX_R"), RD + sym("DMA_CONS_INDEX_R")
+    TC, TP = TD + sym("DMA_CONS_INDEX_T"), TD + sym("DMA_PROD_INDEX_T")
+    blk8 = lambda x26: (x26 & -sym("CPUBSS")) + 0x800000         # the card's block, where start.s has it: 8 MiB behind the
+    BLK, X26 = blk8(SHR), BSS + sym("SHARED")                    # first processor's BSS, which x26 is in: at its first byte
+    rxb = lambda i: BLK + 2048 * (i & 255)                       # here (SHR), SHARED into it after a real start (X26)
+    txb = lambda i, b=BLK: b + 0x80000 + 2048 * (i & 255)
+    has6, hasdh = "tcp6" in SYM, "dhcp" in SYM
+    hks, RB = os.urandom(176), 0x44200000
+    poke(r, bss("HKS"), hks)
+    poke(r, bss("MYRING"), struct.pack("<Q", RB))
+    def descs():                         # both rings' descriptors, as `nicinit` leaves them
+        poke(r, RD, b"".join(struct.pack("<III", 0x08008000, rxb(i), 0) for i in range(256)))
+        poke(r, TD, b"".join(struct.pack("<III", 0, txb(i), 0) for i in range(256)))
+    descs()
+    class Fr(bytes): pass
+    def frame(n, kind="tcp", st=0x6000, ln=None):
+        """A frame of n bytes as the card has it: st = its descriptor's low 16 bits (SOP | EOP,
+        and what else the test says), ln = the length there (n + 2 if the test says nothing)."""
+        f = bytearray(tcp_frame(os.urandom(4), random.getrandbits(16), n=max(n, 64)))
+        if kind == "udp": f[23] = 17
+        if kind == "v6":
+            src, dst = os.urandom(16), os.urandom(16)
+            f = bytearray(frame6(src, dst, 6, tcp6_body(src, dst, random.getrandbits(16), 443, 1, 2, data=os.urandom(max(n - 74, 0)))))
+        f = Fr(bytes(f[:n]) + os.urandom(2040 - n))      # (and what lies behind it in its buffer)
+        f.n, f.st, f.ln = n, st, n + 2 if ln is None else ln
+        f.take = not st & 0x1f and 2 <= f.ln <= 1520
+        f.len = min(f.ln - 2, 1514)
+        return f
+    def whose(f, ncpum):                 # the processor a frame is for (`rput`)
+        if hasdh and f[12:14] == b"\x08\x00" and f[23] == 17: return 0
+        h = prf6_model(hks, f[22:38], f[54:58]) if has6 and f[12] & 0x80 else prf_model(hks, f)
+        return struct.unpack("<I", h[12:16])[0] & ncpum
+    seen = set()
+    def arrive(frames, at, ncpum=0, n=4, held=0, how="drain", cpun=0, keep16=False):
+        """The card has put these frames in, from index `at` on, where our index is (at: its 32
+        bits as the register has them); each ring has n places, `held` of them taken; then
+        `drain` (or how). Returns what the consumer index must be after."""
+        rstep = 4 * n * 64 + (n + 1) * 2048
+        poke(r, bss("HSMASK"), struct.pack("<I", n - 1))
+        poke(r, bss("RSTEP"), struct.pack("<I", rstep))
+        poke(r, shr("NCPUM"), struct.pack("<II", ncpum, ncpum + 1))
+        poke(r, bss("CPUN"), struct.pack("<I", cpun))
+        c0 = random.getrandbits(32)      # where each ring's counts are
+        for p in range(4):
+            poke(r, RB + p * rstep, struct.pack("<I", c0))
+            poke(r, RB + p * rstep + 64, struct.pack("<I", u32(c0 - held)))
+        for j, f in enumerate(frames):
+            i = at + j & 255
+            poke(r, RD + 12 * i, struct.pack("<I", (f.ln & 0xfff) << 16 | random.getrandbits(4) << 28 | f.st))
+            poke(r, rxb(i), os.urandom(2) + f)
+        poke(r, RC, struct.pack("<I", at))
+        poke(r, RP, struct.pack("<I", (at + len(frames) & 0xffff) | random.getrandbits(16) << 16))
+        if how == "tbd":
+            j = r.call("tbd", s=KEEP)
+            checks.append(lambda: r.res[j][0] == 0 or fail("bdrain, %d frames: changed %d of x0-x15, x18, x29" % (len(frames), r.res[j][0])))
+        else:
+            i, j = regs(r, how)
+            checks.append(lambda: kept(r, j) or fail(how + " changed one of x19-x22"))
+        put = [0] * 4
+        if cpun: frames = []             # (`bdrain` on another processor: nothing moves)
+        for f in frames:
+            seen.add(("drop", f.st & 0x1f, f.ln) if not f.take else ("cut", f.ln) if f.ln > 1516 else "take")
+            if not f.take: continue
+            p = whose(f, ncpum)
+            if f[12:14] == b"\x08\x00" and f[23] == 17 and struct.unpack("<I", prf_model(hks, f)[12:16])[0] & ncpum: seen.add("udp")
+            if f[12] & 0x80 and p: seen.add("v6")
+            if held + put[p] >= n: seen.add("full"); continue    # its ring is full: lost
+            place = RB + p * rstep + ((c0 + put[p]) % n + 1) * 2048
+            r.call("tnop", dump=(place, 4), want=struct.pack("<I", f.len), name="length in ring %d" % p)
+            r.call("tnop", dump=(place + 16, f.len), want=f[:f.len], name="frame in ring %d" % p)
+            put[p] += 1
+        for p in range(4):
+            r.call("tnop", dump=(RB + p * rstep, 4), want=struct.pack("<I", u32(c0 + put[p])), name="frames put into ring %d" % p)
+        after = u32(at + len(frames))
+        r.call("tnop", dump=(RC, 4), want=struct.pack("<I", after), name="RDMA's consumer index after %d frames from %#x" % (len(frames), at))
+        return after & 0xffff if keep16 else after
+    sizes = (60, 61, 64, 65, 127, 128, 129, 590, 1513, 1514)
+    some = lambda k, kinds=("tcp",): [frame(random.choice(sizes), random.choice(kinds)) for _ in range(k)]
+    at = arrive(some(3), 0)                                      # from where a card starts
+    at = arrive([], at)                                          # nothing has come: nothing moves
+    at = arrive(some(5), 0x00fd)                                 # round the ring: descriptors 253 to 255, 0, 1
+    at = arrive(some(6, ("tcp", "udp", "v6")), 0xfffc, 3, n=8)   # round the index: the register gets 0x10002,
+    at = arrive(some(4), at)                                     # and a card that kept that goes on right,
+    at = arrive(some(3), at, keep16=True)                        # as does one that keeps 16 bits of it
+    at = arrive(some(2), at)
+    for st in (0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x601f, 0x8000, 0x1000, 0x0fe0, 0xffe0):   # the error bits, and the others
+        at = arrive([frame(100), frame(200, st=st), frame(300)], at, n=8)
+    for ln in (0, 1, 2, 3, 16, 62, 1516, 1517, 1518, 1520, 1521, 1522, 2047, 2048, 4095):         # the length it says
+        at = arrive([frame(0, ln=ln), frame(77)], at, n=8)
+    at = arrive(some(6), at, n=4, held=1)                        # a ring with room for three: the rest is lost,
+    at = arrive(some(2), at, n=4, held=4)                        # or with none; the buffers are the card's again
+    for ncpum in (1, 3, 3, 1, 3):                                # whose frame it is (test_ring: `rput`)
+        at = arrive(some(12, ("tcp", "tcp", "udp", "v6")), at, ncpum, n=16)
+    at = arrive(some(256, ("tcp", "tcp", "udp", "v6")), 0x7fb3, 3, n=256)   # all 256 at once
+    at = arrive(some(256), 0xff80, 0, n=256, keep16=True)        # and round the index with them
+    at = arrive(some(3), at, 3, how="bdrain", cpun=2)            # `bdrain` on another processor: nothing;
+    at = arrive(some(3), at, 3, how="bdrain")                    # on the first: `drain`,
+    for k in range(4): at = arrive(some(k), at, 3, how="tbd")    # and it keeps what it says
+    poke(r, bss("CPUN"), bytes(4))
+    poke(r, shr("NCPUM"), struct.pack("<II", 0, 1))
+    # `txbuf` and `txgo` (the card's own: test/drv.s calls them vtxbuf, vtxgo)
+    can, TXF = [0xa0a0, 0xa1a1, 0xa2a2, 0xa3a3, 0xa4a4, 0xa5a5, 0xa6a6], bss("TXF")
+    def send(n, at, sent=None, named=None, x19=None, x26=None):
+        """A frame of n bytes goes out: our index (TDMA's producer index) is `at`, the card
+        has sent up to `sent` (16 bits; above them whatever). named: what the descriptor
+        says of where its buffer is (which `txgo` does not ask: anything, if not given);
+        x26, if not the test's own. Returns our index after."""
+        f, own, was = os.urandom(n), os.urandom(2048), os.urandom(2048 + 64)
+        if sent is None: sent = at - random.choice((0, 1, 100, 255))
+        if named is None: named = random.choice((txb(at), 0, 0x800, random.getrandbits(32)))
+        buf, hi, lock = txb(at, blk8(x26 or SHR)), random.getrandbits(32), x26 or shr("TXLOCK")
+        poke(r, TP, struct.pack("<I", at))
+        poke(r, TC, struct.pack("<I", sent & 0xffff | random.getrandbits(16) << 16))
+        poke(r, TD + 12 * (at & 255), struct.pack("<III", random.getrandbits(32), named, hi))
+        poke(r, lock, bytes(4))
+        poke(r, buf - 32, was)           # (the card's buffer, and what lies around it)
+        _, g = regs(r, "vtxbuf", *can)
+        r.call("tnop", dump=(shr("TXLOCK"), 4), want=bytes(4), name="TXLOCK after txbuf: not taken")
+        checks.append(lambda: (reg(r, g)[19] == TXF and [reg(r, g)[x] for x in range(7)] == can and kept(r, g, but=(19,)))
+                              or fail("txbuf: x19 = %#x for %#x, or a register changed" % (reg(r, g)[19], TXF)))
+        poke(r, TXF, f + own[n:])
+        a = can[:2] + [n] + can[3:5] + ([x26, sym("vtxgo")] if x26 else can[5:])     # (x26: by way of drv.s's tx26)
+        _, h = regs(r, "tx26" if x26 else "vtxgo", *a, s={19: TXF if x19 is None else x19})
+        checks.append(lambda: ([reg(r, h)[x] for x in range(7)] == a and kept(r, h, s={19: TXF}))
+                              or fail("txgo, %d bytes at %#x: changed a register (x19 = %#x)" % (n, at, reg(r, h)[19])))
+        end = (n & ~15) + 16             # (so far the copy goes: whole 16s, and what lay behind the frame with them)
+        r.call("tnop", dump=(buf - 32, 2048 + 64), want=was[:32] + f + own[n:end] + was[32 + end:],
+               name="the frame of %d bytes in the card's buffer %d, and nothing else there" % (n, at & 255))
+        r.call("tnop", dump=(TXF, 2048), want=f + own[n:], name="the frame where it was built")
+        r.call("tnop", dump=(TD + 12 * (at & 255), 12), want=struct.pack("<III", n << 16 | 0x7fc0, named, hi),
+               name="descriptor %d: length, QTAG, SOP, EOP, CRC; and what it said of its buffer, as it was" % (at & 255))
+        r.call("tnop", dump=(TP, 4), want=struct.pack("<I", u32(at + 1)), name="TDMA's producer index after %#x" % at)
+        r.call("tnop", dump=(lock, 4), want=bytes(4), name="TXLOCK after txgo")
+        return u32(at + 1)
+    descs()
+    at = 0
+    sizes = (60, 1514, 42, 54, 86, 342, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 50, 51, 52, 53, 55, 56, 59, 61, 63, 64, 65, 590, 1499, 1500, 1513, 1535, 1536)
+    assert {n % 16 for n in sizes} == set(range(16))             # (the test's own)
+    for n in sizes:
+        at = send(n, at)
+    at = 0x00fe
+    for n in (60, 1514, 77, 78): at = send(n, at)                # round the ring
+    at = 0xfffe
+    for n in (60, 1514, 79, 80): at = send(n, at)                # round the index: the register gets 0x10000,
+    for n in (81, 82): at = send(n, at & 0xffff)                 # or a card keeps 16 bits of it
+    at = send(83, 0x12345, 0x12345 - 255)                        # all but one are the card's still: room for one
+    there, lay = 0x45000040, os.urandom(2048 + 64)               # a descriptor that names another place than its
+    poke(r, there - 32, lay)                                     # buffer's: the frame is in the buffer all the same,
+    at = send(84, at, named=there)                               # and nothing goes there;
+    r.call("tnop", dump=(there - 32, 2048 + 64), want=lay, name="the place a descriptor named that is not its buffer: as it was")
+    at = send(85, at, x19=0x1919)                                # the frame is where `txbuf` said, whatever x19 is;
+    for n in (86, 1514, 60, 87): at = send(n, at + 125, x26=X26) # and x26 as a real start has it: the block is behind its BSS
+    # `gtab` and its two tables (GTAB, os.s): what U-Boot's bcmgenet.c writes, in its order
+    UM, RR, TR_, RG, TG = 0x0800, 0x3000, 0x5000, 0x3040, 0x5040   # UniMAC; ring 16's registers, RDMA's and TDMA's; and what their rings share
+    ring = lambda b, t: [(b + 0x14, 0), (b + (0x00 if t else 0x2c), 0), (b + (0x2c if t else 0x00), 0), (b + 0x1c, 256 * 3 - 1)]   # start, read and write pointer, end
+    seq1 = ([(0x0004, 3), (0x0008, 2), (0x0008, 0),                         # the port: an external PHY; the receive buffers flushed
+             (UM + 0x08, 0), (UM + 0x08, 1 << 13 | 1 << 15), (UM + 0x08, 0),    # the MAC off, reset with its clock looped back, out of it
+             (UM + 0x14, 1536), (0x0300, 2), (0x03b4, 1),                   # the longest frame; two bytes in front of each; RBUF_TBUF_SIZE_CTRL
+             (TG + 4, 0), (RG + 4, 0), (UM + 0x334, 1), (UM + 0x334, 0),    # both DMAs off, the transmit side flushed
+             (RG + 0xc, 8)] + ring(RR, 0) + [(RR + 0x10, 256 << 16 | 2048), (RR + 0x28, 5 << 16 | 16), (RG, 1 << 16),
+             (TG + 0xc, 8)] + ring(TR_, 1) + [(TR_ + 0x24, 1), (TR_ + 0x28, 0), (TR_ + 0x10, 256 << 16 | 2048), (TG, 1 << 16)])
+    seq2 = [(TG + 4, 1 << 17 | 1), (RG + 4, 1 << 17 | 1)]                   # ring 16's buffers, and the DMA on
+    enc = lambda q: b"".join(struct.pack("<3H", o + 3, v & 0xffff, v >> 16) if v >> 16 else struct.pack("<2H", o + 1, v) if v
+                             else struct.pack("<H", o) for o, v in q) + bytes(2)
+    r.call("tnop", dump=(ro("GTAB"), len(enc(seq1) + enc(seq2))), want=enc(seq1) + enc(seq2), name="GTAB: the registers and values, in U-Boot's order")
+    PAT, regs_ = 0x5a5a5a5a5a5a5a5a, {}
+    r.call("tfill", G, G + 0x6000, PAT)
+    for q, tab in ((seq1, ro("GTAB")), (seq2, ro("GTAB") + len(enc(seq1)))):
+        regs_.update(q)
+        _, j = regs(r, "t89", 0, 0, 0, 0, G, tab, sym("gtab"))
+        d = r.call("tnop", dump=(G, 0x6000), name="the card's registers")
+        def look(j=j, d=d, end=tab + len(enc(q)), now=dict(regs_)):
+            got = struct.unpack("<%dI" % 0x1800, r.res[d][2])
+            wrong = [(4 * i, got[i]) for i in range(0x1800) if got[i] != now.get(4 * i, PAT & 0xffffffff)]
+            if wrong or reg(r, j)[4] != G or reg(r, j)[5] != end or not kept(r, j):
+                fail("gtab: registers %s; x9 = %#x for %#x" % (["%#x = %#x" % w for w in wrong[:4]], reg(r, j)[5], end))
+        checks.append(look)
+    bad += r.run()
+    for c in checks: c()
+    # The card at work: the second processor (test/drv.s: tgcard)
+    r, checks, n = Run(), [], 16
+    for at_, b_ in ((bss("HSMASK"), struct.pack("<I", n - 1)), (bss("MYRING"), struct.pack("<Q", RB)), (RB, bytes(4)), (RB + 64, bytes(4)),
+                    (shr("TXLOCK"), bytes(4)), (TXV, bytes(8)), (G + sym("MDIO_CMD"), bytes(4))):
+        poke(r, at_, b_)
+    descs()
+    at0, had, ra = 0xfff8, 254, 0x80fe           # our index; frames the card still has; where the receive ring is
+    come = [frame(61), frame(60), frame(1514), frame(333)]   # frames that come in while we wait: for the lock, then for room
+    for j, f in enumerate(come):
+        poke(r, RD + 12 * (ra + j & 255), struct.pack("<I", f.ln << 16 | f.st))
+        poke(r, rxb(ra + j), os.urandom(2) + f)
+    poke(r, RC, struct.pack("<II", ra, ra)[:4])
+    poke(r, RP, struct.pack("<I", ra | 0x00070000))
+    poke(r, TC, struct.pack("<II", (at0 - had & 0xffff) | 0x00030000, at0))     # (and TP behind it)
+    script, phy = bytes([1, 1, 2, 255, 0]), [0x0123, 0xfedc, 0x7949, 0x796d]
+    mlog, flog = r.space(64), r.space(8 * 1024)
+    z, zb = r.space(144), bytearray(144)
+    for o, v in ((16, r.space(2064) + 16), (24, r.space(0x4000) + 0x4000), (40, TC), (48, RP), (56, TD), (64, G + sym("MDIO_CMD")),
+                 (72, r.data(struct.pack("<%dH" % len(phy), *phy))), (80, mlog), (88, r.data(script)), (96, flog), (104, len(come) - 1), (128, 0x5555)):
+        struct.pack_into("<Q", zb, o, v)
+    poke(r, z, bytes(zb))
+    r.call("tgon", z)
+    cmds = [0x04387007, 0x08380000, 0x043c8c55, 0x083c0000, 0x08210000, 0x08390000]   # to the PHY: writes (1 << 26) and reads (2 << 26)
+    answers, said = [], iter(phy)
+    for c in cmds:
+        _, j = regs(r, "t89", 0x5555, c, 0, 0, G, 0, sym("mdio"))
+        answers.append((j, c, next(said) if c >> 27 & 1 else c & 0xffff))
+    def sum33(b):                        # (tgcard's sum of a frame's bytes)
+        s = 0
+        for x in b: s = 33 * s + x & 0xffffffff
+        return s
+    M, room, e, card = 300, 256 - had, 0, [(0, 0)] * had         # card: what it will have noted of each frame, in order
+    sent, sends = 0, []                                          # frames the card has sent; our calls
+    for m in range(M):
+        if room == 0:                    # the ring is full: this one waits until the card has sent some
+            k = script[e] or 256
+            e, room, sent = e + 1, k, sent + k
+        f = os.urandom((60, 1514, 61, 590, 42, 1513, 77, 342)[m % 8])
+        if m == 0:                       # the first, with room in the ring, and the lock another's (tgcard has the rest)
+            poke(r, shr("TXLOCK"), struct.pack("<I", 1))
+            poke(r, z + 120, struct.pack("<Q", 1))
+        _, j = regs(r, "tsend", r.data(f), 0, len(f))
+        if m == 0:
+            r.call("tnop", dump=(z + 120, 16), want=struct.pack("<QQ", 0, at0),
+                   name="the lock another's: given back when txgo had waited; TDMA's producer index then")
+        sends.append((j, f, at0 + m))
+        card.append((len(f) << 16 | 0x7fc0, sum33(f)))
+        room -= 1
+    assert room and e == len(script)     # (the test's own: the last one leaves room, so the card does nothing after it)
+    r.call("tgoff", z)
+    r.call("tnop", dump=(z + 112, 8), want=struct.pack("<Q", e), name="how often the card found the ring full")
+    r.call("tnop", dump=(flog, 8 * sent + 8), want=b"".join(struct.pack("<II", *c) for c in card[:sent]) + bytes(8),
+           name="the frames as the card sent them: length and flags, and their bytes' sum")
+    r.call("tnop", dump=(TC, 8), want=struct.pack("<II", (at0 - had + sent & 0xffff) | 0x00030000, u32(at0 + M)), name="TDMA's two indices")
+    for _, f, at in sends[sent - had:]:                          # those the card still has: where they lie
+        r.call("tnop", dump=(txb(at), len(f)), want=f, name="the frame in the card's buffer %d" % (at & 255))
+        r.call("tnop", dump=(TD + 12 * (at & 255), 12), want=struct.pack("<III", len(f) << 16 | 0x7fc0, txb(at), 0), name="descriptor %d" % (at & 255))
+    r.call("tnop", dump=(shr("TXLOCK"), 4), want=bytes(4), name="TXLOCK at the end")
+    r.call("tnop", dump=(RB, 4), want=struct.pack("<I", len(come)), name="frames that came in while we waited: in the ring")
+    r.call("tnop", dump=(RC, 4), want=struct.pack("<I", ra + len(come)), name="RDMA's consumer index")
+    for j, f in enumerate(come):
+        r.call("tnop", dump=(RB + (j + 1) * 2048, 4), want=struct.pack("<I", f.len), name="its length")
+        r.call("tnop", dump=(RB + (j + 1) * 2048 + 16, f.len), want=f[:f.len], name="a frame that came in while we waited")
+    r.call("tnop", dump=(mlog, 4 * len(cmds) + 4), want=struct.pack("<%dI" % len(cmds), *[c | 1 << 29 for c in cmds]) + bytes(4),
+           name="mdio: the commands as the PHY got them (START_BUSY)")
+    bad += r.run(cpu="max", qemu=["-smp", "2"], timeout=120)
+    for j, c, v in answers:
+        if reg(r, j)[0] & 0xffff != v or reg(r, j)[0] >> 29 & 1 or reg(r, j)[4] != G or not kept(r, j):
+            fail("mdio %#x: w0 = %#x, to say %#x" % (c, reg(r, j)[0], v))
+    for j, f, at in sends:
+        if reg(r, j)[0] or reg(r, j)[1] != TXF or not kept(r, j, but=(19,)):
+            fail("txbuf and txgo, frame at %#x: %d registers not kept; its place %#x" % (at, reg(r, j)[0], reg(r, j)[1]))
+    # Two processors send at once, each from memory of its own (test/drv.s: tgtwo)
+    r, N, at0, X2 = Run(), 120, 0xff90, 0x46000000
+    for at_, b_ in ((shr("TXLOCK"), bytes(4)), (TXV, bytes(8)), (RC, struct.pack("<I", 0x1234)), (RP, struct.pack("<I", 0x1234)),
+                    (TC, struct.pack("<II", at0, at0)), (X2 + sym("CPUN"), struct.pack("<I", 1))):
+        poke(r, at_, b_)
+    descs()
+    fr = [[os.urandom(random.choice((60, 1514, 61, 590, 42, 1513, 77, 342, 1, 16, 1536))) for _ in range(N)] for _ in range(2)]
+    lists = [r.data(b"".join(struct.pack("<QQ", r.data(f), len(f)) for f in fs) + bytes(16)) for fs in fr]
+    z, zb = r.space(64), bytearray(64)
+    for o, v in ((16, r.space(2064) + 16), (24, r.space(0x4000) + 0x4000), (40, lists[1]), (48, X2)):
+        struct.pack_into("<Q", zb, o, v)
+    poke(r, z, bytes(zb))
+    i = r.call("tgtwo", z, lists[0], dump=(z + 56, 8), want=bytes(8), name="the second processor: registers not kept by txbuf or txgo")
+    r.call("tnop", dump=(TC, 8), want=struct.pack("<II", at0, at0 + 2 * N), name="TDMA's indices after two processors' frames")
+    r.call("tnop", dump=(shr("TXLOCK"), 4), want=bytes(4), name="TXLOCK after two processors' frames")
+    d = r.call("tnop", dump=(TD, 12 * 256), name="descriptors")
+    b = r.call("tnop", dump=(txb(0), 2048 * 256), name="buffers")
+    bad += r.run(cpu="max", qemu=["-smp", "2"], timeout=120)
+    if r.res[i][0]: fail("two at once: the first processor: %d registers not kept by txbuf or txgo" % r.res[i][0])
+    nx = [0, 0]                          # each one's next: its frames are in the ring in its order, among the other's
+    for k in range(at0, at0 + 2 * N):
+        ln, where, hi = struct.unpack_from("<III", r.res[d][2], 12 * (k & 255))
+        got = r.res[b][2][2048 * (k & 255):][:ln >> 16]
+        who = [c for c in (0, 1) if nx[c] < N and fr[c][nx[c]] == got]
+        if not who or ln & 0xffff != 0x7fc0 or where != txb(k) or hi:
+            fail("two at once: the frame at %#x is neither one's next (%d bytes; descriptor %#x, %#x; they are at %s)" % (k, ln >> 16, ln, where, nx))
+            break
+        nx[who[0]] += 1
+    # `nicinit` as a whole, with the second processor as the PHY, and as the firmware where it makes `nicinit` wait (tgcard)
+    r, MB, checks = Run(), sym("MBOX"), []
+    poke(r, G + sym("MDIO_CMD"), bytes(4))
+    runs, said, asked = [], [], []
+    for k in range(8):                   # what the PHY says was agreed (auxiliary status, bits 8-10): each of the eight
+        blk, mac, ext = 0x47000000 + (k << 21), os.urandom(6) + bytes(2), random.getrandbits(32)
+        if k == 7: blk = blk8(X26)       # (the last: the block where a real start has it, for x26 = X26)
+        rp, tc = random.getrandbits(32), random.getrandbits(16) << 16 | 0x1100 + k
+        a1, a2, aux = random.getrandbits(16), random.getrandbits(16), random.getrandbits(16) & ~0x700 | k << 8
+        link = [[0x7949, 0x794d, 0x7969, 0x796d], [0x796d], [0x0004, 0x0020, 0xffdb, 0x0024]][k % 3]     # LSTATUS 4, ANEGCOMPLETE 0x20
+        said += [a1, a2] + link + [aux]
+        asked += [0x04387007, 0x08380000, 0x04388107 | a1, 0x043c0c00, 0x083c0000, 0x043c8c00 | a2 & 0x1ff] + [0x08210000] * len(link) + [0x08390000]
+        runs.append((k, blk, mac, ext, rp, tc, aux))
+    mlog = r.space(4 * len(asked) + 4)
+    z, zb = r.space(160), bytearray(160)
+    for o, v in ((16, r.space(2064) + 16), (24, r.space(0x4000) + 0x4000), (40, TC), (48, RP), (56, TD), (64, G + sym("MDIO_CMD")),
+                 (72, r.data(struct.pack("<%dH" % len(said), *said))), (80, mlog), (88, r.space(16)), (96, r.space(16)), (136, MB),
+                 (144, r.data(b"".join(q[2] for q in runs if q[0] & 1)))):
+        struct.pack_into("<Q", zb, o, v)
+    poke(r, z, bytes(zb))
+    r.call("tgon", z)
+    for k, blk, mac, ext, rp, tc, aux in runs:
+        r.call("tfill", G, G + 0x6000, PAT)                      # (in which START_BUSY is off)
+        poke(r, blk, bytes(20) + (bytes(8) if k & 1 else mac) + bytes(4))    # the block, zeroed (and what the firmware has answered)
+        box = ((MB + 0x20, 0), (MB, 0x5a5a5a5a), (MB + 0x18, 0xc0000000)) if k & 1 else ((MB + 0x20, 0x5a5a5a5a), (MB, blk | 0xc0000008), (MB + 0x18, 0))
+        for at_, v in ((RP, rp), (TC, tc), (G + sym("EXT_RGMII_OOB_CTRL"), ext)) + box:     # (the mailbox: its status last, and `nicinit`
+            poke(r, at_, struct.pack("<I", v))                                              # at once: tgcard is full for a while only)
+        _, j = regs(r, "nicinit", s={19: blk})
+        d = r.call("tnop", dump=(G, 0x6000), name="the card's registers")
+        r.call("tnop", dump=(bss("MAC"), 8), want=mac, name="nicinit: MAC")
+        r.call("tnop", dump=(blk, 32), want=struct.pack("<5I", 32, 0, 0x00010003, 8, 0) + mac + bytes(4), name="nicinit: its message to the firmware")
+        r.call("tnop", dump=(MB + 0x20, 4), want=struct.pack("<I", blk | 0xc0000008), name="nicinit: the mailbox: where the message is, and channel 8")
+        def look(k=k, blk=blk, mac=mac, ext=ext, rp=rp, tc=tc, aux=aux, j=j, d=d):
+            now = dict(seq1 + seq2)
+            now.update({sym("RDMA") + sym("DMA_PROD_INDEX_R"): rp, sym("RDMA") + sym("DMA_CONS_INDEX_R"): rp,
+                        sym("TDMA") + sym("DMA_CONS_INDEX_T"): tc, sym("TDMA") + sym("DMA_PROD_INDEX_T"): tc,
+                        sym("UMAC_MAC0"): int.from_bytes(mac[:4], "big"), sym("UMAC_MAC1"): int.from_bytes(mac[4:6], "big"),
+                        sym("MDIO_CMD"): 0x08390000 | aux, sym("EXT_RGMII_OOB_CTRL"): (ext | 0x70) & ~0x10020,
+                        sym("UMAC_CMD"): k // 3 << 2 | 0x13})
+            for i in range(256):
+                now.update({sym("RDMA") + 12 * i: 0x08008000, sym("RDMA") + 12 * i + 4: blk + 2048 * i, sym("RDMA") + 12 * i + 8: 0,
+                            sym("TDMA") + 12 * i: 0, sym("TDMA") + 12 * i + 4: blk + 0x80000 + 2048 * i, sym("TDMA") + 12 * i + 8: 0})
+            got = struct.unpack("<%dI" % 0x1800, r.res[d][2])
+            wrong = [(4 * i, got[i]) for i in range(0x1800) if got[i] != now.get(4 * i, PAT & 0xffffffff)]
+            if wrong or reg(r, j)[19] != blk + 0x80000 or not kept(r, j, but=(19,)):
+                fail("nicinit %d: registers %s (to be %s); x19 = %#x" % (k, ["%#x = %#x" % w for w in wrong[:6]],
+                                                                        ["%#x" % now.get(w[0], PAT & 0xffffffff) for w in wrong[:6]], reg(r, j)[19]))
+        checks.append(look)
+    f = os.urandom(1514)                 # And a frame after the last, with x26 as that start has it: `txgo`, which asks no
+    poke(r, TXF, f)                      # descriptor, puts it where `nicinit` has told the card that its buffer is
+    poke(r, X26, bytes(4))
+    regs(r, "tx26", 0, 0, len(f), 0, 0, X26, sym("vtxgo"))
+    r.call("tnop", dump=(TD + 12 * (tc & 255), 12), want=struct.pack("<III", len(f) << 16 | 0x7fc0, txb(tc, blk), 0),
+           name="nicinit, then txgo: the descriptor: the frame's length, and its buffer as nicinit named it")
+    r.call("tnop", dump=(txb(tc, blk), len(f)), want=f, name="nicinit, then txgo: the frame in the buffer that nicinit's descriptor names")
+    r.call("tnop", dump=(TC, 8), want=struct.pack("<II", tc, u32(tc + 1)), name="nicinit, then txgo: TDMA's two indices")
+    r.call("tnop", dump=(X26, 4), want=bytes(4), name="nicinit, then txgo: TXLOCK")
+    r.call("tgoff", z)
+    r.call("tnop", dump=(mlog, 4 * len(asked) + 4), want=struct.pack("<%dI" % len(asked), *[c | 1 << 29 for c in asked]) + bytes(4),
+           name="nicinit: what it asked the PHY and told it, in order")
+    bad += r.run(cpu="max", qemu=["-smp", "2"], timeout=120)
+    for c in checks: c()
+    want = {"take", "full", ("cut", 1518), ("cut", 1520), ("drop", 0, 1521), ("drop", 0, 1), ("drop", 16, 202)}
+    if not want <= seen or (hasdh and "udp" not in seen) or (has6 and "v6" not in seen):
+        fail("the test's own: of %s only %s" % (want, seen))
+    return bad
+test_genet.need = "gtab"
 
 if __name__ == "__main__":
     which = sys.argv[2:] or [n[5:] for n in list(globals()) if n.startswith("test_")]

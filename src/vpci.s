@@ -24,7 +24,8 @@
 // zeroed, and the tables are at its end). Each queue's megabyte holds, beyond virtio.s's:
 .equ Q_NOTE,   0x0ff0               // qword: where the card is told about it; qword: its number
 .equ Q_LEFT,   0x0fe8               // dword (the generator's): bytes of its buffer not yet taken
-.equ VRNQ,     NST + 0x60           // qword: the generator's queue's megabyte
+.equ VRNQ,     VTX + 0x20           // qword: the generator's queue's megabyte (`vinit`'s notes
+                                    // on it follow the network card's: 24 bytes)
 .if Q_NOTE < Q_AVAIL + 6 + 2 * 256 || Q_NOTE + 16 > Q_DESC
   .error "Q_NOTE is between the avail ring and the descriptors"
 .endif
@@ -32,19 +33,18 @@
 // nicinit: finds the network card and the generator (virtio-rng), resets them and starts
 // them: MAC = the card's address, its two queues as virtio.s's `nicinit` makes them (N = 256
 // buffers each or as many as it allows, all of queue 0's handed to it), the generator's
-// one buffer handed to it. Either missing: `reset`. Clobbers x1-x6, x8-x15.
+// one buffer handed to it. Either missing: `reset`. Clobbers x1-x6, x8-x16.
 nicinit:
         mov x15, x30
-        movz w13, #0x1af4                // the generator: 1af4:1044, queue 0 of one buffer,
-        movk w13, #0x1044, lsl #16       // behind the card's block
+        movz w16, #0x1af4                // the generator: 1af4:1044, queue 0 of one buffer,
+        movk w16, #0x1044, lsl #16       // behind the card's block
         mov w1, #1
         mov w4, #0
         add x8, x19, #0x200, lsl #12
-        str x8, [x28, #VRNQ]
+        add x9, x28, #VRNQ + 32          // (its notes: VRNQ)
         bl vinit
-        movz w13, #0x1af4                // the network card: 1af4:1041, queues 1 and 0, in
-        movk w13, #0x1041, lsl #16       // the card's block
-        mov w1, #256
+        sub w16, w16, #0x30, lsl #12     // the network card: 1af4:1041, queues 1 and 0, in
+        mov w1, #256                     // the card's block
         mov w4, #1
         mov x8, x19
         bl vinit
@@ -52,28 +52,28 @@ nicinit:
         str x2, [x28, #MAC]              // (and two bytes that nobody reads)
         ret x15
 
-// vinit: finds the card whose IDs are w13 (device << 16 | vendor), resets it and starts it
+// vinit: finds the card whose IDs are w16 (device << 16 | vendor), resets it and starts it
 // with the features VERSION_1 (bit 32), and MAC (bit 5) if it has two queues (and what TSO
 // is, if it offers that: os.s): queues w4 (0 or 1) down to 0 in megabytes x8 + q MiB (zeroed,
 // 1 MiB-aligned), each of N = w1 buffers or as many as the card allows (a power of two up
 // to 256), all of queue 0's handed to it;
-// virtio.s's notes on each in NST (VRX, VTX: queue 0's are the last written). No such card,
-// or none that takes these features: `reset`. Gives x10 = its registers. Clobbers x2-x6, x9,
-// x11-x14.
+// virtio.s's notes on each in the 32 bytes below x9, which goes down by as much (megabyte,
+// -N, megabyte + Q_BUF: VRNQ, then VTX, VRX: queue 0's are the last written). No such card,
+// or none that takes these features: `reset`. Gives x10 = its registers. Keeps x1, x8, x16;
+// clobbers x2-x6, x11-x14.
 // (Bus master on before the reset: a card the kernel before us left running stopped when it
 // lost that, and is not started again by getting it back: QEMU's virtio-pci.)
 vinit:  movz x2, #(ECAM >> 16) & 0xffff, lsl #16
         movk x2, #ECAM >> 32, lsl #32
         mov w14, #0x604                  // (a bridge's class 6, subclass 4)
+        mov w6, #0x406
 1:      ldr w12, [x2]                    // vendor | device:
-        cmp w12, w13
-        cset w11, eq                     // w11 = 1: the card;
+        subs w11, w12, w16               // w11 = 0: the card;
         ldrh w12, [x2, #0x0a]
         ccmp w12, w14, #4, ne            // eq: it, or a bridge
         b.ne 3f
-        mov w12, #0x406
-        strh w12, [x2, #4]               // command: memory, bus master (INTx off)
-        cbnz w11, 2f
+        strh w6, [x2, #4]                // command: memory, bus master (INTx off)
+        cbz w11, 2f
 3:      add x2, x2, #1, lsl #12          // the next function
         tbz x2, #24, 1b
         b reset
@@ -121,7 +121,6 @@ vinit:  movz x2, #(ECAM >> 16) & 0xffff, lsl #16
         strb w12, [x10, #0x14]           // FEATURES_OK,
         ldrb w12, [x10, #0x14]
         tbz w12, #3, reset               // if it takes them
-        add x9, x28, #VTX + 32
         movz x6, #2048
         movk x6, #2, lsl #32             // a descriptor's end: 2048 bytes, for the device to write
 6:      strh w4, [x10, #0x16]            // queue_select: w4, down to 0
@@ -159,8 +158,7 @@ vinit:  movz x2, #(ECAM >> 16) & 0xffff, lsl #16
         dmb ish
         mov w12, #15
         strb w12, [x10, #0x14]           // DRIVER_OK
-        ldr x12, [x3, #Q_NOTE]
-        strh wzr, [x12]                  // queue 0: there are buffers
+        strh wzr, [x2]                   // queue 0: there are buffers (x2: where it is told)
         ret
 
 // drain: every frame the card has for us goes to a processor's ring (`rput`, poll.s), and
@@ -215,7 +213,7 @@ txbuf:  ldaxr w16, [x26]                 // TXLOCK (x26's first)
         ldr w16, [x28, #VTXK]
         sub w19, w17, w19
         add w19, w19, w16                // those the card has - N:
-        tbz w19, #15, 3f                 // below zero unless it has them all
+        tbz w19, #15, txfull             // below zero unless it has them all
         bic w17, w17, w16                // buffer = descriptor = ring place
         ldr x19, [x28, #VTXB]
         add x19, x19, x17, lsl #11
@@ -224,12 +222,7 @@ txbuf:  ldaxr w16, [x26]                 // TXLOCK (x26's first)
         bfxil x17, x19, #7, #13          // queue's megabyte, Q_DESC + 16 i for Q_BUF + 2048 i)
 .endif
         ret
-3:      stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
-        mov x19, x30                     // card hears of what is queued (some other processor's
-        bl txnow                         // too, which may not have said yet)
-        mov x30, x19
-txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
-        b bdrain                         // by way of the frames that have come)
+        // (txfull, where it must wait: at the file's end)
 
 // txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said, and the queue
 // is free for the next (TXLOCK). It goes out with `txkick`. Keeps the flags and every
@@ -253,18 +246,17 @@ txgo:
         add w17, w17, #1
         dmb ishst
         strh w17, [x16, #Q_AVAIL + 2]
-        mov w17, #1
-        strb w17, [x28, #TXK]
+        str w26, [x28, #TXK]             // (not 0, as for TXLOCK)
         stlr wzr, [x26]                  // TXLOCK
         ret
 
 // txkick: tells the card that there are frames to send, if this processor has queued some
-// that it has not told it about (TXK = 1) and the card wants to be told (txnow: whether we
+// that it has not told it about (TXK is not 0) and the card wants to be told (txnow: whether we
 // have or not). Keeps the flags (`poll` counts on that) and every register but x16, x17.
 // (virtio.s's.)
-txkick: ldrb w17, [x28, #TXK]
+txkick: ldr w17, [x28, #TXK]
         cbz w17, 9f
-txnow:  strb wzr, [x28, #TXK]
+txnow:  str wzr, [x28, #TXK]
         ldr x16, [x28, #VTX]
         // falls through
 
@@ -312,3 +304,11 @@ vtell:  dmb ish                          // (what we wrote is there before we re
         strh wzr, [x6]                   // (queue 0)
 3:
 .endm
+
+        // (`txbuf`, where it must wait)
+txfull: stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
+        mov x19, x30                     // card hears of what is queued (some other processor's
+        bl txnow                         // too, which may not have said yet)
+        mov x30, x19
+txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`, by way of the
+        bdrainm                          // frames that have come: `bdrain`, poll.s, is here)

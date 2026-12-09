@@ -1,11 +1,12 @@
 #!/bin/sh
 # run.sh [QEMU ARGUMENTS]: the PLAT=virt image in QEMU, its serial line on this terminal.
 # It is built first (make PLAT=virt B=build-virt; what the environment has of SITE, NAME,
-# IP, P80... is make's too). The guest's port 443 is at 127.0.0.1:8443, its port 80 at
-# 127.0.0.1:8080 (PORT, HPORT: other ports; B: another build directory). Then, from
-# another terminal: python3 tools/smoke.py
+# IP, P80... is make's too, and CRYPTO=1: the image that uses the AES, PMULL and SHA2
+# instructions, which the processor QEMU plays here has). The guest's port 443 is at
+# 127.0.0.1:8443, its port 80 at 127.0.0.1:8080 (PORT, HPORT: other ports; B: another build
+# directory). Then, from another terminal: python3 tools/smoke.py
 #
-# On a Raspberry Pi 4: `make IP=<its address> NAME=<the name or address clients ask for>`
+# On a Raspberry Pi 4: `make PLAT=rpi4 IP=<its address> NAME=<the name or address clients ask for>`
 # makes build/kernel8.img (the image answers on the address it is built with, IP; without
 # one, on the address a DHCP server gives it). An SD card with a FAT32 partition takes
 # the firmware's files (start4.elf, fixup4.dat and bcm2711-rpi-4-b.dtb, from boot/ of
@@ -18,7 +19,7 @@
 # expect).
 cd "$(dirname "$0")/.." || exit 1
 B=${B:-build-virt}
-make -s PLAT=virt B="$B" || exit 1
+make -s PLAT=virt B="$B" ${CRYPTO:+CRYPTO=$CRYPTO} || exit 1
 G=$(cat "$B/ip")                        # the address the image was built with,
 G=${G:-10.0.2.15}                       # or the one QEMU's DHCP server gives its guest
 exec qemu-system-aarch64 -M virt,virtualization=on -cpu max -m 1024 -display none -serial stdio \

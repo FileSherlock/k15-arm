@@ -52,7 +52,7 @@ dhask:  ldp x7, x2, [x26, #MYIP]         // w7 = our address, w2 = DHB; above th
 // least such a message may have (300, behind the headers), nearly all of them zero.
 // Entered inside `ecin`, and ends by `ecout`. Clobbers x1-x6, x16, x17, x19, v0, v1.
 dhsend: cset w3, cs
-        bl txbuf                         // x19 = a frame of the card's
+        bl txbuf                         // x19 = a frame to send
         mov w1, #344
 1:      subs w1, w1, #8                  // (342 bytes, and two)
         str xzr, [x19, x1]

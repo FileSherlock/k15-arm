@@ -2,7 +2,7 @@
 # dhcptest.sh [SEED | real]: the image's DHCP client (an image without an address of its
 # own: make without IP=), over tap, by k15's tests as they are (k15's tools/dhcptest.sh for
 # this image: tools/tap.sh has the machine).
-#     make PLAT=virt B=build-virt                       (the image: this script builds none)
+#     make                                              (build-virt; this script builds none)
 #     unshare -Urn tools/dhcptest.sh        against a server that does what the test wants,
 #                                           right and wrong: ../k15/tools/dhcptest.py has the
 #                                           list (a minute)
@@ -19,7 +19,7 @@
 cd "$(dirname "$0")/.." || exit 1
 export B=${B:-build-virt}
 K15=${K15:-../k15}
-[[ -f $B/kernel8.img ]] || { echo "FAIL: no image in $B (make PLAT=virt B=$B)"; exit 1; }
+[[ -f $B/kernel8.img ]] || { echo "FAIL: no image in $B (make B=$B)"; exit 1; }
 [[ -s $B/ip ]] && { echo "FAIL: $B is an image with an address of its own ($(cat "$B/ip"))"; exit 1; }
 if [[ ${1:-} != real && -z ${DHCPREAL_IN:-} ]]; then
   exec env DHCPD=none tools/tap.sh python3 "$K15/tools/dhcptest.py" "$@"

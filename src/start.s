@@ -81,11 +81,11 @@ apstart:
         // which is zeroed below, until the first has made everything it will read (`cpus`:
         // GO, in the card's block, which the first writes around its cache; we read around
         // ours, the MMU being off). The `isb` behind SCTLR_EL2 orders that look before all
-        // we read then.
-1:      wfe
+        // we read then. Each time it wakes and may not go yet, it begins anew, as if the
+        // stub had sent it again (that saves a branch: all of `apstart` can be done twice).
+        wfe
         ldr x1, [x19, #GO]
-        cbz x1, 1b
-        b 9f
+        cbnz x1, 9f
 apspin: mov x0, #1
         b apstart
         // The first: the other three get out of the stub (the event that makes them look

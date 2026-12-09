@@ -1,13 +1,20 @@
 // genet.s: `nicinit`, `drain`, `txbuf`, `txgo`, `txkick` — the Raspberry Pi 4's Ethernet: the
 // BCM2711's GENET v5 with a BCM54213PE on its MDIO bus (address 1), polled: no interrupts.
 // After U-Boot's drivers/net/bcmgenet.c (the order of things, ring 16, the indices) and
-// Linux's bcmgenet.h and broadcom.c (the names). NOT RUN ANYWHERE YET: QEMU has no GENET.
+// Linux's bcmgenet.h and broadcom.c (the names). NEVER RUN ON A CARD: QEMU has no GENET.
+// (What runs without one, `make test` does, all of it, in an image made for that, where
+// the card's registers are RAM and a second processor is the PHY and the firmware:
+// plat.inc, test_genet in test/unit.py.)
 //
 // The 2 MiB block boot gives us (not cached: the card reads and writes it behind our back):
 // 256 receive buffers of 2 KiB, then 256 transmit buffers of 2 KiB. Descriptor i of a ring
-// is buffer i for good. What says how far we are is the card's own registers: no state
-// here (the block is behind the processors' BSS, as start.s lays memory out: `txbuf` finds
-// it from x26).
+// is buffer i for good. A receive descriptor says where its buffer is, and `drain` reads
+// that there, as U-Boot does; nobody is known to read a transmit descriptor back, so
+// `txgo` does not either: the block is behind the processors' BSS, as start.s lays memory
+// out, and it finds a buffer from x26. What says how far we are is the card's own
+// registers: no state here. A frame to send is built in the processor's own memory (TXF,
+// `txbuf`), with no lock held, and `txgo` copies it into the block: nothing else of ours
+// writes there.
 
 .equ GENET_HI,          GENET >> 16     // (GENET = 0xfd580000)
 .equ SYS_PORT_CTRL,     0x0004          // PORT_MODE_EXT_GPHY = 3
@@ -182,9 +189,8 @@ drain:  movz x16, #GENET_HI, lsl #16
         tst w9, #0xffff
         b.eq 9f
         dmb oshld                        // (what the card says comes before what it wrote: readl)
-        and w3, w7, #0xff
-        add w3, w3, w3, lsl #1
-        add x3, x16, x3, lsl #2          // its descriptor
+        add x3, x16, w7, uxtb #2         // its descriptor: which, the count's low 8 bits
+        add x3, x3, w7, uxtb #3          // say; 12 bytes each
         ldp w4, w1, [x3]
         ubfx w2, w4, #16, #12            // the length, with two bytes of padding in front
         sub w2, w2, #2                   // (RBUF_ALIGN_2B)
@@ -204,54 +210,85 @@ drain:  movz x16, #GENET_HI, lsl #16
         b 1b
 9:      ret
 
-// txbuf: x19 = where to build the next frame to send (2 KiB of room), and the transmit ring
-// is this processor's (TXLOCK) until `txgo`, which must follow: each frame has its own
-// buffer, the next of 256 in a circle; while the card still has all of them, wait. Whoever
-// waits, for the ring or for the card, sees to the frames that come meanwhile (`bdrain`),
-// and then calls again: by going back to the `bl` that brought it here, which is how this
-// is to be called. Keeps x0-x15 (and x18 up); clobbers x16, x17, v0-v7 and the flags.
+// txgo: the frame of x2 bytes (1 to 1536) that this processor has built at TXF, where
+// `txbuf` said, goes out. With the transmit ring ours (TXLOCK): the next descriptor, of
+// 256 in a circle, says what it is (the length, QTAG 0x3f, SOP, EOP, and the card appends
+// the CRC; it also pads what is shorter than 60 bytes); the frame is copied into that
+// descriptor's buffer (where that is, `nicinit` has told the card: the word is neither
+// read back nor written again; we find the buffer as the file's head says), 16 bytes at a
+// time from the last down, so up to 16 bytes behind the frame are read and written too;
+// the count of frames put in moves on, and the ring is free for the next. While
+// another processor has the ring, or the card still has all 256 buffers: wait. Whoever
+// waits sees to the frames that come meanwhile (`bdrain`), and then calls again: by going
+// back to the `bl` that brought it here, which is how this is to be called.
+// Keeps x0-x15 and x18 up, but x19: that has the count of frames meanwhile, and is what
+// `txbuf` says after, whatever it was. Clobbers x16, x17 and v0 (the copy's 16 bytes);
+// where it waits, v1-v7 and the flags too (`bdrain`).
 // The lock: taken with `ldaxr`/`stlxr`, given back with `stlr`: what the last one to hold it
 // did (the card's count of frames put in is read after it wrote it) comes before what we do.
-txbuf:  ldaxr w16, [x26]                 // TXLOCK (x26's first)
+// TXF is one bit, which the copy's count has lost when it is done (`tbnz`), and from what
+// the count is then, TXF - 16, with GENET's upper half the card's count of frames is still
+// within a `str`'s reach.
+.if TXF != 1 << 13 || MAXCPU != 4 || CPUBSS != 0x200000 || SHARED >= CPUBSS
+  .error "genet.s: `txgo` counts on TXF, and on the card's block 8 MiB behind the BSS that x26 is in (start.s)"
+.endif
+.if TEST
+vtxgo:
+.else
+txgo:
+.endif
+0:      ldaxr w16, [x26]                 // TXLOCK (x26's first)
         cbnz w16, txwait
         stlxr w16, w26, [x26]            // (not 0)
-        cbnz w16, txbuf
+        cbnz w16, 0b
         movz x16, #GENET_HI, lsl #16
         movk x16, #TDMA
         ldr w17, [x16, #DMA_CONS_INDEX_T]
         ldr w19, [x16, #DMA_PROD_INDEX_T]
-        sub w17, w19, w17
-        tst w17, #0xff00
-        b.ne 3f
-        and x19, x19, #0xff
-        add x19, x26, x19, lsl #11       // (x26 is the first processor's x28 + SHARED)
-        add x19, x19, #0x880, lsl #12    // the transmit buffers: the block's second 512 KiB
-        sub x19, x19, #SHARED
-        ret
-3:      stlr wzr, [x26]                  // No room: the ring is free while we wait
-txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
-        b bdrain                         // by way of the frames that have come)
-
-// txgo: the frame of x2 bytes at x19 (where `txbuf` said) goes out: its descriptor says so
-// (the length, QTAG 0x3f, SOP, EOP, and the card appends the CRC; it also pads what is
-// shorter than 60 bytes), the count of frames put in moves on, and the ring is free for
-// the next (TXLOCK). Clobbers x16, x17.
-txgo:   movz x16, #GENET_HI, lsl #16
-        movk x16, #TDMA
-        ldr w17, [x16, #DMA_PROD_INDEX_T]
-        and w17, w17, #0xff
-        add w17, w17, w17, lsl #1
-        add x17, x16, x17, lsl #2        // its descriptor (the first 3 KiB of TDMA are those)
+        sub w17, w19, w17                // frames the card still has (16 bits of each count):
+        tbnz w17, #8, 3f                 // 256 is all of them, and there are never more
+        add x17, x16, w19, uxtb #2       // the next one's descriptor: which, the count's low 8
+        add x17, x17, w19, uxtb #3       // bits say; 12 bytes each (the first 3 KiB of TDMA)
         mov w16, #0x7fc0
         orr w16, w16, w2, lsl #16
         str w16, [x17]
-        and x16, x17, #-4096
-        ldr w17, [x16, #DMA_PROD_INDEX_T]
-        add w17, w17, #1
+        and x17, x26, #-CPUBSS           // Its buffer: from the first processor's BSS (x26 is
+        bfi x17, x19, #11, #8            // in it) 8 MiB on is the block (start.s), and in its
+        add x17, x17, #0x880 - (TXF >> 12), lsl #12 // second 512 KiB a buffer each 2 KiB
+        bic x16, x2, #15                 // (`nicinit`). Less TXF: x16, TXF + how far into the
+        add x16, x16, #TXF               // frame, is then the same from x28 and from there.
+1:      ldr q0, [x28, x16]               // The copy: from the frame's last 16 bytes
+        str q0, [x17, x16]
+        sub x16, x16, #16                // down to its first (below TXF, bit 13 is off)
+        tbnz x16, #13, 1b
+        add w19, w19, #1                 // (the count as we found it: the ring is ours)
+        movk x16, #GENET_HI, lsl #16     // (x16 was TXF - 16: that far into GENET now)
         dmb oshst                        // (the frame and its descriptor first: writel)
-        str w17, [x16, #DMA_PROD_INDEX_T]
-        stlr wzr, [x26]                  // TXLOCK (see `txbuf`)
+        str w19, [x16, #TDMA + DMA_PROD_INDEX_T - (TXF - 16)]
+        stlr wzr, [x26]                  // TXLOCK
+        // falls through: x19 is the caller's again
+
+// txbuf: x19 = where to build the next frame to send: 2 KiB of this processor's own (TXF),
+// the same every time. That is memory like any other, which the card's block is not (it
+// is not cached), and nobody else's: no lock, no waiting, and nothing of the card's is
+// touched until `txgo` copies the frame there. Keeps every other register and the flags.
+.if TEST
+vtxbuf:
+.else
+txbuf:
+.endif
+        add x19, x28, #TXF
         // falls through
 
 // txkick: nothing to tell this card: `txgo` has.
-txkick: ret
+.if TEST
+vtxkick:
+.else
+txkick:
+.endif
+        ret
+
+        // (`txgo`, where it must wait)
+3:      stlr wzr, [x26]                  // No room: the ring is free while we wait
+txwait: sub x30, x30, #4                 // (back to the caller's `bl txgo`, by way of the
+        bdrainm                          // frames that have come: `bdrain`, poll.s, is here)

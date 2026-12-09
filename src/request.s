@@ -43,14 +43,11 @@ record: stp x3, x19, [sp, #-16]!
         b.ne 6f                          // (an alert: the client is leaving)
         add x2, x1, x2
         ldr x4, [x1]                     // (its first bytes: 23 or the tag behind it, if it has so few)
-        movz x5, #0x4800, lsl #16        // "HEAD ", 3 bytes up (where lsl #24 moves the first 5
-        movk x5, #0x4145, lsl #32        // bytes of x4)
-        movk x5, #0x2044, lsl #48
-        cmp x5, x4, lsl #24
+        ldp x5, x6, [x27, #HEAD - robase] // x5 = "HEAD ", 3 bytes up (where lsl #24 moves the first
+        cmp x5, x4, lsl #24              // 5 bytes of x4); w6 = "GET "
         cset w19, eq                     // (1: only the head)
         add x1, x1, x19
-        li w5, 0x20544547                // "GET "
-        ccmp w4, w5, #4, ne
+        ccmp w4, w6, #4, ne
         b.ne .Lr405
         add x0, x27, #H_HOST - robase    // A request needs a Host line, and one without is told so
         bl pick_line                     // and closed (RFC 9112, 3.2)
@@ -58,8 +55,8 @@ record: stp x3, x19, [sp, #-16]!
         b.ne 5f
         add x11, x1, #4                  // x11 = the path, up to a space, a question mark or the end
         ldrb w8, [x1, #3]!               // (a byte 23 at the latest); w5 = its hash (FNV-1a), which
-        li w5, 0xb347da67                // the space before it starts: this, xor that space, times
-        li w6, 0x01000193                // the prime is 0x811c9dc5, the hash of nothing
+        ldp w5, w6, [x27, #FNV - robase] // the space before it starts: 0xb347da67, xor that space,
+                                         // times the prime w6 is 0x811c9dc5, the hash of nothing
 1:      eor w5, w5, w8
         mul w5, w5, w6
         ldrb w8, [x1, #1]!
@@ -130,7 +127,7 @@ pick:
         mov w4, #10
         bl seek                          // (w9 = 2: brotli, 4: gzip)
         ldr w7, [x5]                     // Named, and not as what the client does not want
-        li w8, 0x303d713b                // (";q=0" behind it)?
+        ldr w8, [x27, #Q0 - robase]      // (";q=0" behind it)?
         ccmp w7, w8, #4, eq
         add w7, w12, #6                  // (brotli: four on; gzip: two on)
         sub w7, w7, w9
@@ -162,17 +159,15 @@ pick:
         mov w12, #A_405
         // falls through
 5:      orr w19, w12, w19, lsl #15       // (C_AS: the head flag is bit 15)
-        bl geom                          // x9 = the response table, w8 = TXN, w13 = TXEND
-        ldp w5, w6, [x24, #C_SND]        // w5 = C_SND, w6 = C_ACK
+        bl geom                          // x9 = the response table, w8 = TXN, w13 = TXEND,
+        ldp w5, w6, [x24, #C_SND]        // w10 = C_FLG, w15 = C_SR; w5 = C_SND, w6 = C_ACK
         eor w6, w6, w13                  // Has the client all of the response before?
         cmp w6, #1
         b.hs 8f                          // (cs: not yet)
-        ldr w6, [x24, #C_SR]
-        add w6, w6, w8                   // The new one's records are numbered on from its,
+        add w6, w15, w8                  // The new one's records are numbered on from its,
         stp w6, w5, [x24, #C_SR]         // and it begins where we are (C_RS)
         strh w19, [x24, #C_AS]
-        ldrb w7, [x24, #C_FLG]
-        bic w7, w7, #F_DUP3
+        bic w7, w10, #F_DUP3
         strb w7, [x24, #C_FLG]
         ldr b0, [x24, #C_CW]             // It starts with no fewer segments on their way than any
         movi v1.8b, #WIN                 // connection may start with, and no more than 64 KB of

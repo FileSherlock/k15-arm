@@ -172,7 +172,7 @@ class Model:
         s.esi = e.FRA + s.eax + 34
         for o in (e.P_SEQ, e.P_ACK): s.fr[o:o + 4] = s.fr[o:o + 4][::-1]
         s.call("clock", {})
-        s.fr[e.P_MORE] = s.fr[e.P_EV] = 0
+        s.fr[e.P_MORE] = s.fr[e.P_EV] = 0; s.more = 0   # (more: tcp.s has it in bit 8 of w0, not in FR)
         s.edx = s.F(e.P_FL)
         s.eax = M32 if s.c_find() else 0
         if s.eax == 0:
@@ -274,7 +274,7 @@ class Model:
             if s.Cg(e.C_LEN, 2) == 0: s.Cw(e.C_HS, 2, 0)
         if s.slot[e.C_FLG] & e.F_DEFER:
             s.slot[e.C_FLG] &= ~e.F_DEFER
-            s.fr[e.P_MORE] = s.fr[e.P_MORE] + 1 & 255
+            s.more = 1
         return "ak1"
     def L_odd(s):
         if s.slot[s.e.C_FLG] & s.e.F_SYN and s.c_ckx(): return "mk1"    # (its own slot, as it is)
@@ -307,7 +307,7 @@ class Model:
         if s.eax == 0:
             if s.ecx or s.F(e.P_FL) & 1: return "new"
             if s.edx == 2: return "resend"
-            return "ack" if s.fr[e.P_MORE] else "quiet"
+            return "ack" if s.more else "quiet"
         if s.eax > s.ecx or s.eax == s.ecx and not s.F(e.P_FL) & 1:
             if s.ecx and s.edx: return "resend"
             return "ack"

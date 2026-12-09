@@ -3,7 +3,7 @@
 # a command run against it: a real Ethernet segment (ARP, neighbour discovery, the host's
 # own TCP, DHCP from a server that is ours to choose). k15's tap.sh for this image: its
 # tools run here as they are, from this directory (they find the image's files in $B):
-#     make PLAT=virt B=build-virt                       (the image: this script builds none)
+#     make                                              (build-virt; this script builds none)
 #     unshare -Urn tools/tap.sh python3 ../k15/tools/acktest.py
 # No root needed inside a throwaway namespace (unshare -Urn). Environment:
 #   B=build-virt   the image's build directory      PLAT=virt|hz   the machine (tools/run.sh,

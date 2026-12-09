@@ -9,7 +9,7 @@
 // this frame, and its checksum right, it is one of two things. A neighbour's question who
 // has our address: `nd`. Or TCP for our address (IP6: the one the image was built with),
 // which is made to look like the IPv4 frame that all of `tcp` knows, and goes on there
-// (`.Lsums`):
+// (`.Lsum6`):
 //   The 40 bytes of header go, and the segment moves down the 20 bytes by which that
 //   header was longer. The frame keeps its type, which says what an answer has to look
 //   like (`tcp_seg`), and the client's address, in three pieces, where an IPv4 header
@@ -55,8 +55,8 @@ tcp6:   ldur x1, [x25, #14]              // x1 = the header up to the addresses
         mov x2, x22
         bl copy
         stur w23, [x25, #P_LEN]          // (RXLEN)
-        mov x2, x22                      // (TCP's header at least, 20 bytes: `.Lsums` asks, as
-        b .Lsums                         // it asks how long the header says it is)
+        b .Lsum6                         // (x2 = w22. TCP's header at least, 20 bytes: `.Lsums`
+                                         // asks, as it asks how long the header says it is)
 
 // nd: an ICMPv6 message from a neighbour (whole, its checksum right, hop limit 255: it has
 // passed no router, so nobody further away than our own link can ask: `tcp6`; w22 = its
@@ -90,8 +90,8 @@ nd:     ldrh w0, [x25, #54]
         orr x6, x7, x1, lsl #16          // (option 2, 8 bytes; x1: as `ethhdr` left it)
         str x6, [x0]
         add x1, x19, #22                 // (The sum: of the addresses and the message, as they
-        mov w2, #64                      // lie there. Read back from the card's memory, which
-        bl csum                          // a segment's is not: `tcp_seg`.)
+        mov w2, #64                      // lie there. Read back from the frame, which a
+        bl csum                          // segment's is not: `tcp_seg`.)
         strh w4, [x19, #56]
         mov w2, #86
         b txout

@@ -5,8 +5,8 @@
 // os.asm's `shaconst`).
 
 // (What is stored here as a pair lies in os.s as a pair; a TLS bucket is 2 KiB.)
-.if (S_ES - S_EH - 32) | (TMF - OOBASE - 8) | (HSP - TMT - 8) | (MYRING - TQB - 8) | (BUCKET * TSLOT - 2048) | (MAXCPU - 4)
-  .error "setup.s takes S_EH | S_ES, OOBASE | TMF, TMT | HSP, TQB | MYRING for neighbours, a TLS bucket for 2 KiB, MAXCPU for 4"
+.if (S_ES - S_EH - 32) | (TMF - OOBASE - 8) | (HSP - TMT - 8) | (MYRING - TQB - 8) | (CNTDIV - HSMASK - 8) | (BUCKET * TSLOT - 2048) | (MAXCPU - 4)
+  .error "setup.s takes S_EH | S_ES, OOBASE | TMF, TMT | HSP, TQB | MYRING, HSMASK | CNTDIV for neighbours, a TLS bucket for 2 KiB, MAXCPU for 4"
 .endif
 .if (KT & 0x7ff) ^ 0x400
   .error "shaconst ends where bit 10 of its pointer turns 0: KT is to be 0x400 mod 0x800"
@@ -33,7 +33,9 @@ shaconst:
         fsqrt d1, d0                     // y = sqrt(p): HT's, and where y starts
         fcvtzu x10, d1, #32
         and x11, x12, #0x1c
+.ifndef CRYPTO
         eor x11, x11, #4                 // (the state's words lie in swapped pairs: `shablk`)
+.endif
         str w10, [x13, x11]
 3:      fdiv d2, d0, d1                  // y = sqrt(p / y) until w11 (from that index, 0-28)
         fsqrt d1, d2                     // is 128: 100 to 128 steps, each halving y's distance
@@ -52,7 +54,10 @@ shaconst:
 // of 2 MiB for the card's buffers; x20, x21 = the table space's start and end (see
 // `tables`). It never returns: it ends in `poll`. (In a test build its parts return, to
 // x23: test/drv.s's `tpart`.)
-setup:  bl sboxinit                      // AES's S-box (v16-v31),
+setup:
+.ifndef CRYPTO
+        bl sboxinit                      // AES's S-box (v16-v31),
+.endif
         bl ecinit                        // what the curves need (fields, constants, tables)
         // falls through
 
@@ -86,8 +91,7 @@ tables: sub x1, x21, x20                 // x2 = 4 n: the space's top bit >> 15 
         lsr x2, x2, x1
         sub w1, w2, #1
         str w1, [x28, #TMMASK]
-        lsr w1, w1, #2
-        str w1, [x28, #HSMASK]
+        lsr w3, w1, #2                   // (HSMASK: n - 1)
         add x0, x20, x2, lsl #HS_SHIFT - 2
         add x1, x0, x2, lsl #9
         stp x0, x1, [x28, #OOBASE]       // (and TMF)
@@ -96,7 +100,7 @@ tables: sub x1, x21, x20                 // x2 = 4 n: the space's top bit >> 15 
         add x1, x1, x2, lsl #2
         mrs x0, cntfrq_el0
         lsr x0, x0, #11
-        str x0, [x28, #CNTDIV]
+        stp x3, x0, [x28, #HSMASK]       // (a qword: the zeros behind it are `ringn`'s; and CNTDIV)
         add x0, x1, x2, lsl #6
         stp x1, x0, [x28, #TQB]          // (and MYRING)
         add x3, x2, x2, lsl #3           // RSTEP = 4 n * 64 + (n + 1) * 2048
@@ -155,4 +159,4 @@ secrets:
 .if TEST
         ret x23
 .endif
-        b cpus                           // (the other processors; then `poll`)
+        // falls through to poll.s, the next of .text: `cpus` (the other processors), then `poll`

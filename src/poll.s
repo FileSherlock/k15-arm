@@ -1,4 +1,4 @@
-// poll.s: `apgo`, `cpus`, `poll`, `rput`, `bdrain`, `ethhdr`, `reset` — the other
+// poll.s: `cpus`, `poll`, `apgo`, `rput`, `bdrain`, `ethhdr`, `reset` — the other
 // processors' start, the polling loop, the rings frames reach each processor through (what
 // a ring is, and `ringn`, `ringd`: os.s), what every frame we send begins with, and the
 // machine's end (port of ../k15/src/poll.asm, of setup.asm's start of the processors and
@@ -6,44 +6,9 @@
 // The card is in virtio.s (PLAT=virt), vpci.s (hz) or genet.s (the Pi 4): `nicinit`,
 // `drain`, `txbuf`, `txgo`, `txkick`.
 
-// apgo: where another processor goes on (from `apstart`: its MMU is on, x26-x28 are the
-// first processor's). It takes the next number, in one step (no two get the same; and no
-// more than MAXCPU - 1 are ever told to come: `cpus`), and with it its memory: the BSS that
-// `cpus` made for it, a copy of the first's, in which its ring and its queue of waiting
-// connections are RSTEP further on for each number, and its two hands start at its number
-// (`hsnew`, `tidle`); the S-box in v16-v31. Then it lives off the frames the first
-// processor puts in its ring. Never returns.
-.if MAXCPU != 4 || HSNEXT - CPUN != 4 || MYRING - TQB != 8
-  .error "poll.s: `cpus` counts up to four; `apgo` writes CPUN | HSNEXT and TQB | MYRING as pairs"
-.endif
-apgo:   add x1, x26, #NCPU
-1:      ldaxr w19, [x1]
-        add w19, w19, #1
-        stlxr w2, w19, [x1]
-        cbnz w2, 1b
-        add x28, x28, x19, lsl #21
-        add sp, x28, #STACK_OFF
-        add x25, x28, #FR_OFF
-        stp w19, w19, [x28, #CPUN]       // (and HSNEXT: its handshake buffers, `hsnew`)
-        str w19, [x28, #THAND]           // (its SYNs of late: `tidle`)
-        bl sboxinit
-        ldr w0, [x28, #RSTEP]
-        umull x0, w0, w19
-        ldp x1, x2, [x28, #TQB]          // (and MYRING)
-        add x1, x1, x0
-        add x2, x2, x0
-        stp x1, x2, [x28, #TQB]
-2:      ldr w0, [x26, #NCPUA]            // Until the first processor has counted us: so many
-        cbz w0, 2b                       // take frames. One that gets none has nothing to do,
-        cmp w19, w0                      // and must not go through the motions either: its
-        b.lo poll                        // turn at the SYNs of late (`tidle`) would be at
-                                         // another's.
-// rest: a processor with nothing to do, for good.
-rest:   wfi
-        b rest
-
-// cpus: where `setup` ends: the other processors are started, and counted. It does not
-// return: it falls through to `poll`. Clobbers x0-x4, x16, x19.
+// cpus: where `setup` ends (`secrets` falls through to here: this file begins with it):
+// the other processors are started, and counted. It does not return: it falls through to
+// `poll`. Clobbers x0-x4, x16, x19.
 // Each of the others gets a copy of our BSS as it is now: all that boot has made (the
 // tables' places, the keys of `prf` and of every key schedule, the curves' tables, the
 // card's notes), and nothing yet of what must not be the same on two processors (the
@@ -95,7 +60,8 @@ cpus:   add x0, x28, #CPUBSS >> 12, lsl #12
 // each takes a frame of its own ring through `tcp`, where it lies (`ringn`, `ringd`: os.s;
 // x25, and x19 and w20 are the ring's meanwhile, which `tcp` keeps), and when there is none,
 // does what is due, in FR (x25 is the ring's until then: neither `drain` nor `dhask` looks
-// at it). If frames keep coming, the card is told of ours every 32 of them. Never returns.
+// at it). If frames keep coming, a virtio card is told of ours every 32 of them. Never
+// returns.
 poll:   ldr w0, [x28, #CPUN]
         cbnz w0, 1f
         bl drain                         // (the first processor's: before every frame it handles)
@@ -105,9 +71,14 @@ poll:   ldr w0, [x28, #CPUN]
 1:      ringn 2f
         bl tcp
         ringd
+.if VIRT
         b.ne poll
 2:      bl txkick                        // the card hears what we have queued for it (it keeps the
         b.lo poll                        // flags: lo after the 32nd frame, hs when there is none).
+.else
+        b poll                           // (the Pi's card has heard of each: `txgo`)
+2:
+.endif
         add x25, x28, #FR_OFF            // None: x25 is FR again, and it is time to see who has
         bl tidle                         // waited too long for an ack,
         bl tqrun
@@ -116,6 +87,44 @@ poll:   ldr w0, [x28, #CPUN]
         bl stock
         b poll
 
+// apgo: where another processor goes on (from `apstart`: its MMU is on, x26-x28 are the
+// first processor's). It takes the next number, in one step (no two get the same; and no
+// more than MAXCPU - 1 are ever told to come: `cpus`), and with it its memory: the BSS that
+// `cpus` made for it, a copy of the first's, in which its ring and its queue of waiting
+// connections are RSTEP further on for each number, and its two hands start at its number
+// (`hsnew`, `tidle`); the S-box in v16-v31. Then it lives off the frames the first
+// processor puts in its ring. Never returns.
+.if MAXCPU != 4 || HSNEXT - CPUN != 4 || MYRING - TQB != 8
+  .error "poll.s: `cpus` counts up to four; `apgo` writes CPUN | HSNEXT and TQB | MYRING as pairs"
+.endif
+apgo:   add x1, x26, #NCPU
+1:      ldaxr w19, [x1]
+        add w19, w19, #1
+        stlxr w2, w19, [x1]
+        cbnz w2, 1b
+        add x28, x28, x19, lsl #21
+        add sp, x28, #STACK_OFF
+        add x25, x28, #FR_OFF
+        stp w19, w19, [x28, #CPUN]       // (and HSNEXT: its handshake buffers, `hsnew`)
+        str w19, [x28, #THAND]           // (its SYNs of late: `tidle`)
+.ifndef CRYPTO
+        bl sboxinit
+.endif
+        ldr w0, [x28, #RSTEP]
+        umull x0, w0, w19
+        ldp x1, x2, [x28, #TQB]          // (and MYRING)
+        add x1, x1, x0
+        add x2, x2, x0
+        stp x1, x2, [x28, #TQB]
+2:      ldr w0, [x26, #NCPUA]            // Until the first processor has counted us: so many
+        cbz w0, 2b                       // take frames. One that gets none has nothing to do,
+        cmp w19, w0                      // and must not go through the motions either: its
+        b.lo poll                        // turn at the SYNs of late (`tidle`) would be at
+                                         // another's.
+// rest: a processor with nothing to do, for good.
+rest:   wfi
+        b rest
+
 // rput (in the card's `drain`): the frame of w2 bytes (1514 at most) at x1, in the card's
 // buffer, goes into the ring of the processor whose connection it is: copied in 64s, so up
 // to 63 bytes more are read and written. Which processor: the hash of its addresses and
@@ -123,24 +132,24 @@ poll:   ldr w0, [x28, #CPUN]
 // places of a client's early segment and its SYN of late; those are then that processor's
 // too), among the 2^k that take frames (NCPUM). With one processor nothing is hashed. A
 // ring that is full loses the frame: its client sends again.
-// Clobbers x0-x2, x5, x6, x9, v0-v7 and the flags; keeps x30 (on the stack, round `prf`).
+// Clobbers x0-x2, x5, x6, x9, v0-v7 and the flags; keeps x30 (on the stack, round `prf`,
+// and NCPUM with it).
 .macro rput
         ldp x0, x6, [x28, #MYRING]       // (ours: the first processor's; and HSMASK: n - 1)
         ldr w9, [x26, #NCPUM]
         cbz w9, .Lrp1\@
         // --- whose frame it is: this is the one place that says ---
 .ifndef OURIP                            // (UDP over IPv4 is the first processor's: it may be a
-        ldrh w9, [x1, #12]               // DHCP server's answer, and the one who asks is the
-        ldrb w5, [x1, #23]               // one who knows what was asked, and the only one to
-        cmp w9, #8                       // change what is known: `dhcp`)
+        ldrh w5, [x1, #12]               // DHCP server's answer, and the one who asks is the
+        cmp w5, #8                       // one who knows what was asked, and the only one to
+        ldrb w5, [x1, #23]               // change what is known: `dhcp`)
         ccmp w5, #17, #0, eq
         b.eq .Lrp1\@
 .endif
-        str x30, [sp, #-16]!
+        stp x30, x9, [sp, #-16]!         // (and NCPUM)
         bl prf                           // (keeps all but x5, x9 and v1-v7; IPv6: `prf6`)
-        ldr x30, [sp], #16
+        ldp x30, x5, [sp], #16
         umov w9, v0.s[3]
-        ldr w5, [x26, #NCPUM]
         and w9, w9, w5
         // ---
         ldr w5, [x28, #RSTEP]
@@ -167,11 +176,15 @@ poll:   ldr w0, [x28, #CPUN]
 .endm
 
 // bdrain: `drain`, from the middle of what takes long (the X25519 ladder, a nonce of
-// `stock`, a frame of records; waiting for the transmit queue: `txbuf`), on whichever
-// processor: the card's own ring is small (256), and what does not fit there is lost on the
-// wire. On the first processor: what has come goes on to the rings; on another: nothing.
+// `stock`, a frame of records; waiting for the transmit queue: `txbuf`, the Pi's `txgo`),
+// on whichever processor: the card's own ring is small (256), and what does not fit there
+// is lost on the wire. On the first processor: what has come goes on to the rings; on
+// another: nothing.
 // Keeps every register but x16, x17, v0-v7 and the flags (x0-x7 and x9 are all a card's
 // `drain` has of the others: it is written to get by with those).
+// It lies behind the card's code, which ends in `txwait` and falls through to it: a
+// macro, for that, and the last line of virtio.s, vpci.s and genet.s.
+.macro bdrainm
 bdrain: ldr w16, [x28, #CPUN]
         cbnz w16, 9f
         stp x30, x0, [sp, #-80]!
@@ -186,6 +199,7 @@ bdrain: ldr w16, [x28, #CPUN]
         ldp x7, x9, [sp, #64]
         ldp x30, x0, [sp], #80
 9:      ret
+.endm
 
 // ethhdr: at x0 (which moves on by 12) the start of a frame to the sender of the one in FR:
 // to its address, from ours; and two bytes of junk behind that, where the caller puts the

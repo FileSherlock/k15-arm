@@ -140,8 +140,8 @@ segack: mov x15, x30
 // made: so many behind it), x3 = from this number | the ack, x10 = the last segment's header
 // word of flags | a segment's bytes, x15 = where it returns to (the card's `txbuf` and
 // `txgo` keep x0-x15); x19 = the frame. The checksums are summed as the header is
-// made, and the bytes as they are copied: nothing is read back from the frame (which on the
-// Pi is memory that is not cached).
+// made, and the bytes as they are copied: nothing is read back from the frame (which is
+// the card's memory on virtio; on the Pi our own, from where `txgo` copies it: genet.s).
 tcp_seg:
         mov w6, #0xffff                  // (all of it in one segment)
         mov x15, x30
@@ -152,7 +152,7 @@ tcp_seg:
         tbz w4, #1, 5f                   // whatever comes, at once; checksum 0 for now,
         add w12, w12, w2, lsl #2         // nothing urgent. (A SYN's "payload" is its options:
 5:      orr x10, x6, x12, lsl #32        // so much longer its header.)
-1:      bl txbuf                         // x19 = a frame; and the ring is ours until `txgo`
+1:      bl txbuf                         // x19 = a frame (virtio's: and the ring is ours until `txgo`)
 .ifdef TSO
 .ifdef OURIP6
         ldrb w5, [x25, #12]              // (bit 7: the frame in hand came over IPv6)
@@ -180,8 +180,7 @@ tcp_seg:
         tbnz w4, #7, .Lseg6              // goes: its headers, and back at 6 below)
 .endif
 .endif
-        movz w6, #0x0008                 // IPv4, a header of 20 bytes, nothing special,
-        movk w6, #0x0045, lsl #16
+        ldp w6, w9, [x27, #IPH - robase] // IPv4, a header of 20 bytes, nothing special (w9: below),
         add w8, w7, #40
         rev16 w8, w8                     // so many bytes with the headers, no id
         stp w6, w8, [x0], #8
@@ -189,9 +188,7 @@ tcp_seg:
         add w8, w8, #0x6c5               // (and what the header has besides)
         adds x4, x6, x8
         bl csumf                         // w4 = the IP header's checksum
-        movz w9, #0x0040                 // never to be fragmented, TTL 64, TCP
-        movk w9, #0x0640, lsl #16
-        stp w9, w4, [x0]
+        stp w9, w4, [x0]                 // never to be fragmented, TTL 64, TCP (IPH's second word)
         ror x9, x6, #32                  // The addresses: from ours, which is where the frame
         str x9, [x19, #26]               // in hand was sent to, to the client's
         add w9, w7, #26                  // TCP's checksum (all from here on): the pseudo header
@@ -252,7 +249,13 @@ tcp_seg:
         add x3, x3, x10, lsl #32
         subs w2, w14, #0
         b.gt 1b
+.ifdef TSO
+        mov x30, x15                     // (A frame for the card to cut, .Lbig, of which w10
+        tbnz w10, #17, txkick            // says where its sum begins, 34 or 54 << 16: the card
+        ret                              // is told at once. Any other: w10 is 0x1ffff at most.)
+.else
         ret x15
+.endif
 .ifdef TSO
         // A frame for the card to cut up (the caller's own: its bytes are where they are).
         // The 12 bytes in front of it say so: its sums are to be made (1); it is TCP over
@@ -260,8 +263,8 @@ tcp_seg:
         // bytes (w10: a record's); a sum covers what follows the headers of Ethernet and
         // IP, and goes 16 bytes behind where that begins. Where the sum goes we put what
         // is ours to add: the pseudo header's, as it is. The card gives each segment these
-        // headers, the flags to the last, and is told at once: there is a round trip's
-        // worth in such a frame. (x0 = the frame's bytes; x9: where we return to.)
+        // headers, the flags to the last, and is told at once (8, and what follows it):
+        // there is a round trip's worth in such a frame. (x0 = the frame's bytes.)
 .Lbig:  bl csumf
         eor w4, w4, #0xffff
         movz w5, #0x0101
@@ -271,19 +274,15 @@ tcp_seg:
         tbz w6, #3, 1f
         add w5, w5, #0x300
 1:      sub w6, w6, #20
+        bfi w10, w6, #16, #16
 .else
         movk w5, #54, lsl #16
-        mov w6, #34
+        movk w10, #34, lsl #16
 .endif
-        bfi w10, w6, #16, #16
         stp w5, w10, [x19, #-12]
         mov w5, #16
         stur w5, [x19, #-4]
-        mov x9, x15
-        adr x15, 9f
         b 8b                             // (the rest is a segment's)
-9:      mov x30, x9
-        b txkick
 .endif
 .ifdef OURIP6
         // The same over IPv6 (the frame in hand came that way: `tcp6`). The header is 40

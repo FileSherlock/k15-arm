@@ -33,14 +33,14 @@ ackno:  ldr w0, [x24, #C_NXT]
 // goes in TXN records, and its last byte has the sequence number before TXEND.
 // The site is where x27 says (os.s: `site`), and C_AS is ours (`record`): a number of the
 // response table.
-// Gives x9 = the response table, w8 = TXN, w13 = TXEND (`record`); clobbers x10, x11 and
-// x14-x17 too, and nothing else.
+// Gives x9 = the response table, w8 = TXN, w13 = TXEND, w10 = C_FLG, w15 = C_SR (`record`);
+// clobbers x11, x14, x16 and x17 too, and nothing else.
 geom:   ldrb w10, [x24, #C_FLG]
-        ubfx w10, w10, #2, #2
+        ubfx w14, w10, #2, #2
         add x11, x27, #MSSTAB - robase
-        ldrh w10, [x11, x10, lsl #1]     // w10 = TXM,
-        sub w11, w10, #22                // w11 = TXP: without a record's header, the byte that
-        stp w10, w11, [x28, #TXM]        // says what it holds, and its tag
+        ldrh w14, [x11, x14, lsl #1]     // w14 = TXM,
+        sub w11, w14, #22                // w11 = TXP: without a record's header, the byte that
+        stp w14, w11, [x28, #TXM]        // says what it holds, and its tag
         ldrh w8, [x24, #C_AS]
         site x9, AT_OFF
         ubfiz x14, x8, #4, #15
@@ -57,7 +57,7 @@ geom:   ldrb w10, [x24, #C_FLG]
         stp w16, w8, [x28, #TXL]
         mov w13, #22
         madd w13, w8, w13, w16           // and with what they add, so many bytes on the wire
-        ldr w14, [x24, #C_RS]
+        ldp w15, w14, [x24, #C_SR]       // (w14 = C_RS)
         add w13, w13, w14
         str w13, [x28, #TXEND]
         ret
@@ -197,9 +197,6 @@ sendseg:
         and w16, w16, #0xffff
         cmp w16, w15, uxth
         b.ls 2f
-.if HZ == 0
-        mov w17, #1                      // (queue 1: `txnow`)
-.endif
         bl txnow
         bl bdrain
         b 1b

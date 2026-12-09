@@ -247,18 +247,17 @@ tidle:  mov x17, x30
         ldp x8, x6, [x28, #TMF]          // the SYNs, and when they came
         ldp w7, w5, [x28, #THAND]        // how far we are; how many places, less 1
         ldr w12, [x26, #NCPUA]           // (so far apart are ours)
-        mov w13, #8
+        add w13, w7, w12, lsl #3         // (8 of them on)
 1:      and w9, w7, w5
         add w7, w7, w12
         ldr w10, [x6, x9, lsl #2]
         sub w11, w4, w10                 // how long it has been there, if anything is (signed:
         cmp w11, #512                    // one noted this very tick may be a tick ahead)
-        ccmp w10, #0, #4, ge
-        b.ne 2f
-        subs w13, w13, #1
-        b.ne 1b
-2:      str w7, [x28, #THAND]            // (eq: none was)
-        b.eq 9f
+        ccmp w10, #0, #4, ge             // (ne: this one)
+        ccmp w7, w13, #4, eq             // (ne: not this one, and not the last: on. eq, with cs:
+        b.ne 1b                          // that was the last, w7 is w13; with cc: this one)
+        str w7, [x28, #THAND]
+        b.cs 9f                          // (none was)
         ldr w11, [x28, #TLAST]
         cmp w4, w11
         b.eq 9f

@@ -3,16 +3,20 @@
 //
 // In this file: x19 = the 32-byte secret (kept); x0 = where a result goes (it moves on by
 // 32). x0-x17 and v0-v3 are scratch, x18 and x19 up are left alone.
+//
+// make CRYPTO=1 (a processor with ARMv8's Cryptography Extension): the block function is
+// `sha256h`, `sha256h2` and the two that make the words, four rounds each; the state's
+// words lie as they are counted, a to h. Then v4, v5 and v16 (which is nobody's then) are
+// scratch too.
 
 // keys: [x0] = key | iv from the traffic secret at x19: 32 bytes of key (of which AES-128
 // uses 16), then 12 of iv (+ 20 junk bytes: `expand` writes 32). x0 moves on by 64.
 keys:   str x30, [sp, #-16]!
         add x1, x27, #L_KEY - robase
-        mov x3, #0
-        bl expand
+        bl 1f
         ldr x30, [sp], #16
         add x1, x27, #L_IV - robase
-        mov x3, #0
+1:      mov x3, #0
         // falls through
 
 // expand: [x0] = HKDF-Expand-Label(secret x19, label x1 = {L, length, text}, context: the 32
@@ -35,18 +39,16 @@ expand: stp x0, x30, [sp, #-16]!         // (where `hmac` keeps them)
         bl copy
         mov w4, #1
         strb w4, [x0], #1                // the first block of output, which is all of it
-        add x3, x28, #HB                 // (where `hmac` puts a message: x3 = 64 + its length)
-        sub x3, x0, x3
-        b 1f
+        b 1f                             // (where `hmac` puts a message)
 
 // hmac: [x0] = HMAC-SHA256(key = 32 bytes at x19, x2 <= 64 bytes at x1). x0 moves on by 32.
 hmac:   stp x0, x30, [sp, #-16]!
-        add x3, x2, #64
         add x0, x28, #HB + 64
         bl copy                          // the message behind the key's block
-1:      mov w4, #0x36
+1:      add x2, x28, #HB
+        sub x2, x0, x2                   // 64 + its length (`hpad` keeps it)
+        mov w4, #0x36
         bl hpad
-        mov x2, x3
         bl sha256                        // the inner hash, in the message's place
         mov w4, #0x5c
         bl hpad
@@ -67,12 +69,18 @@ sha256: stp x0, x30, [sp, #-16]!
 
 // shaout: the hash whose state is at SH to [x0], which moves on by 32 (clobbers v0, v1).
 shaout: ldp q0, q1, [x28, #SH]
+.ifdef CRYPTO
+        rev32 v0.16b, v0.16b             // (a word is four big-endian bytes the wrong way
+        rev32 v1.16b, v1.16b             // round)
+.else
         rev64 v0.16b, v0.16b             // (a pair of words, swapped and little-endian, is 8
         rev64 v1.16b, v1.16b             // big-endian bytes the wrong way round)
+.endif
         stp q0, q1, [x0], #32
         ret
 
 // hpad: HB = the key at x19, each byte xored with w4, in a block of 64. x1 = HB, x0 = HB + 64.
+// (Clobbers v0-v2, and nothing else.)
 hpad:   ldp q0, q1, [x19]
         dup v2.16b, w4
         eor v0.16b, v0.16b, v2.16b
@@ -87,17 +95,16 @@ hpad:   ldp q0, q1, [x19]
 // bytes, at x1, with the padding (0x80, zeros, the length in bits), made in PADB (which is
 // 8 bytes past a multiple of 64: the zeros end where the address's low six bits do, and
 // the 64 bytes from the 0x80 on reach them; PADB has 128).
-// Clobbers x0-x17, v0-v3.
+// Clobbers x0-x17, v0-v3 (CRYPTO: v0-v5, v16).
 shaend: mov x17, x30
         add x0, x28, #PADB
         and x2, x3, #63
         bl copy
-        mov w4, #0x80
-        fmov s1, w4                      // 0x80 and fifteen zeros,
         movi v0.16b, #0
-        stp q1, q0, [x0]
-        stp q0, q0, [x0, #32]            // and 32 zeros more
-        add x0, x0, #64                  // (the first multiple of 64 behind the 0x80)
+        stp q0, q0, [x0]
+        stp q0, q0, [x0, #32]            // 64 zeros, and 0x80 on the first
+        mov w4, #0x80
+        strb w4, [x0], #64               // (the first multiple of 64 behind the 0x80)
         and x0, x0, #~63
         lsl x3, x3, #3
         rev x3, x3
@@ -110,17 +117,57 @@ shaend: mov x17, x30
 
 // shablk: the state at SH takes in the x2 blocks of 64 bytes at x1 (x1 moves on; x2 may be
 // 0). Clobbers x2, x4-x16, v0-v3; x0, x3, x17 and up are left alone.
+.ifdef CRYPTO
+// (CRYPTO: clobbers x2, x16, v0-v5, v16, and WS.) Four rounds a step: v0 = a b c d, v1 = e f g
+// h; the block's words go to WS as they are used, four at a time, which is 256 bytes
+// behind KT: one pointer walks both (K, the sixteen words before, the place of the four,
+// and back), and its low nine bits say how far it is. From the fifth
+// step on the four words are made of the sixteen before them. They are made in the first
+// four steps as well, of what lies in front of WS, and the block's own take their place.
+.if (WS - KT - 256) | (KT & 0x1ff)
+  .error "shablk: KT is 512-aligned, and WS lies behind it"
+.endif
+.arch_extension crypto
+shablk: cbz x2, 9f
+1:      ldp q0, q1, [x28, #SH]
+        add x16, x28, #KT
+2:      ldr q16, [x16], #WS - KT - 64    // k, and on to the words 16 to 1 back
+        ld1 {v2.16b-v5.16b}, [x16], #64
+        sha256su0 v2.4s, v3.4s
+        sha256su1 v2.4s, v4.4s, v5.4s
+        tst w16, #0xc0
+        b.ne 3f
+        ldr q2, [x1], #16                // the first sixteen words are the block's
+        rev32 v2.16b, v2.16b
+3:      str q2, [x16], #KT + 16 - WS     // (and back to the next k)
+        add v2.4s, v2.4s, v16.4s         // k + w
+        mov v3.16b, v0.16b
+        sha256h q0, q1, v2.4s
+        sha256h2 q1, q3, v2.4s
+        tbz x16, #8, 2b                  // (behind K[63], bit 8 of the address is 1)
+        ldp q2, q3, [x28, #SH]
+        add v0.4s, v0.4s, v2.4s
+        add v1.4s, v1.4s, v3.4s
+        stp q0, q1, [x28, #SH]
+        subs x2, x2, #1
+        b.ne 1b
+9:      ret
+.arch_extension nocrypto
+.else
 // The state's words lie in pairs, the second of a pair first: b a | d c | f e | h g, so
 // that c and d are one register and g and h another (the upper half the younger: d = c,
 // c = b is one `extr`), and so is the state where it is kept. a-h: w4, w5, x7, x7, w8, w9,
 // x11, x11. The 64 words of the message schedule go below a stack pointer that climbs
 // through them (which is never used meanwhile, nor aligned: SCTLR_EL2.SA = 0).
+.if KT & 0x1ff
+  .error "shablk: KT is 512-aligned"
+.endif
 shablk: cbz x2, 9f
 1:      ldp w5, w4, [x28, #SH]
         ldr x7, [x28, #SH + 8]
         ldp w9, w8, [x28, #SH + 16]
         ldr x11, [x28, #SH + 24]
-        add x16, x28, #KT                // (256-aligned: its low byte is 4 x the round)
+        add x16, x28, #KT                // (512-aligned: its low bits are 4 x the round)
         sub sp, sp, #256
 2:      tst w16, #0xc0
         b.ne 3f
@@ -165,8 +212,7 @@ shablk: cbz x2, 9f
         extr x7, x5, x7, #32             // d = c, c = b
         mov w5, w4
         add w4, w12, w13                 // a = t1 + t2
-        tst w16, #0xff
-        b.ne 2b
+        tbz x16, #8, 2b                  // (behind K[63], bit 8 of the address is 1)
         str x11, [sp, #-8]!              // (the stack pointer is where it was: below it, the
         stp w9, w8, [sp, #-8]!           // eight words as the state has them)
         str x7, [sp, #-8]!
@@ -179,16 +225,16 @@ shablk: cbz x2, 9f
         subs x2, x2, #1
         b.ne 1b
 9:      ret
+.endif
 
 // copy: x2 bytes from x1 to x0 (x2 may be 0). Both move on, x2 = 0; clobbers x16. Eight
 // bytes at a time, then single ones: where x0 is 1 to 7 above x1, not as a byte at a time.
-copy:   subs x2, x2, #8
-        b.lo 2f
+copy:   b 2f
 1:      ldr x16, [x1], #8
         str x16, [x0], #8
-        subs x2, x2, #8
+2:      subs x2, x2, #8
         b.hs 1b
-2:      adds x2, x2, #8
+        adds x2, x2, #8
         b.eq 4f
 3:      ldrb w16, [x1], #1
         strb w16, [x0], #1

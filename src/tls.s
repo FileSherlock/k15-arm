@@ -157,9 +157,9 @@ handshake:
 // hrrmsg: a HelloRetryRequest for the ClientHello at x22, to x0 (which moves on): a
 // ServerHello as we make them (`shello`), but with the random that says what it is,
 // SHA-256("HelloRetryRequest"), and of the key share only the group we want one for.
-// Keeps x18 and up but x29; clobbers x1-x17, x29, v0-v3, the flags; two bytes behind where
-// x0 ends are written too. (k15's takes the ClientHello in rsi; nothing outside this file
-// calls it.)
+// Keeps x18 and up but x29; clobbers x1-x17, x29, v0-v3 (CRYPTO: v0-v5), the flags; two
+// bytes behind where x0 ends are written too. (k15's takes the ClientHello in rsi; nothing
+// outside this file calls it.)
 hrrmsg: mov x29, x30
         add x0, x0, #6                   // (behind the type, length and version)
         add x1, x27, #L_HRR - robase
@@ -246,11 +246,9 @@ hrrmsg: mov x29, x30
         add x1, x1, #32
         bl derint
         sub x2, x0, x22                  // n + 10: at byte 3 it is 4 too many, at byte 7 it is
-        movz x4, #0x000f                 // 8 too many, which the constant has taken off (and
-        movk x4, #0xfc00, lsl #16        // the first carries into the 03 behind it, a 04 then):
-        movk x4, #0x0303, lsl #32        // 0f 00 00 -4 | 03 03 00 -8
-        movk x4, #0xf800, lsl #48
-        add x4, x4, x2, lsl #24
+        ldr x4, [x27, #CVH - robase]     // 8 too many, which the constant has taken off (and
+        add x4, x4, x2, lsl #24          // the first carries into the 03 behind it, a 04 then):
+                                         // 0f 00 00 -4 | 03 03 00 -8 (CVH, os.s)
         add x4, x4, x2, lsl #56
         str x4, [x22]
         lsl w2, w2, #8                   // 30 n: 0x30 + ((n + 10) << 8) - (10 << 8)
@@ -372,7 +370,7 @@ thx:    mov x4, x22
 // hashed as it grows: TSH is its state after the whole blocks before TPOS, and each call
 // takes in the whole blocks that have come since, then finishes a copy of that state.
 // th1: the same for a transcript that begins anew: x1 = TR, v0 | v1 = the state HT.
-// Returns x0 = behind S_TH. Clobbers x0-x17, x29, v0-v3, the flags.
+// Returns x0 = behind S_TH. Clobbers x0-x17, x29, v0-v3 (CRYPTO: v0-v5), the flags.
 thash:  ldr x1, [x28, #TPOS]
         ldp q0, q1, [x28, #TSH]
 th1:    mov x29, x30

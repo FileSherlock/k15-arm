@@ -8,7 +8,7 @@
 // tcp: handle the frame in FR (x25; RXLEN bytes: the dword in front of it, P_LEN, wherever
 // x25 is). FR stays as it came, except that its sequence number and ack are turned into
 // host order (P_SEQ, P_ACK) and the IP header's end becomes TCP's pseudo header; what we
-// send is built in the card's frames (`tcp_seg`).
+// send is built where the card says (`txbuf`: `tcp_seg`).
 // Keeps x19-x23 (`ecin`), clobbers the rest of what is scratch.
 //
 // Each connection knows the next byte it expects from the client (C_NXT), our next byte
@@ -38,7 +38,7 @@
 //   w23 = the TCP flags as they came (dl); from `.Lnew` on, x23 = the end of our answer
 //         in OB (edi)
 //   w19 = the frame's sequence number, until x19 is a handshake buffer (`hsbuf`, `hsnew`:
-//         ebx; port 443 only); for ARP, a frame of the card's (`txbuf`)
+//         ebx; port 443 only); for ARP, the frame to send (`txbuf`)
 //   w20 = the frame's ack; bit 32 of x20: set on port 443, clear on port 80
 //   w8  = what `.Lest` found (edx, edi): where `ackno`, `ckx` and `sm` leave it (before,
 //         up to `.Lnsyn`, the C flag says whether the frame has no connection: eax);
@@ -117,7 +117,7 @@ tcp:    mov x16, x30
         tbnz w7, #0, dhcp                // (UDP, which `.Larp` sent here: `dhcp`)
 .endif
         cbnz w4, ecout                   // the segment's checksum is right
-        mov w2, w22
+.Lsum6: mov w2, w22                      // (`tcp6` comes here: w22 = TCP's length there too)
 .Lsums: ldrh w3, [x25, #36]              // (x2 = TCP's length.) Our port:
         mov w1, #0xbb01
         cmp w3, #0x5, lsl #12            // 80,
@@ -137,7 +137,7 @@ tcp:    mov x16, x30
         stur x19, [x25, #P_SEQ]          // from here on; w19 = the one, w20 = the other, and
         extr x20, x3, x19, #32           // behind that our port (bit 32: 443)
         bl clock
-        strh wzr, [x25, #P_MORE]         // (and P_EV)
+        strh wzr, [x25, #P_MORE]         // (P_EV, and the byte in front of it)
         ldrb w23, [x25, #P_FL]
         bfi x22, x23, #32, #1
         bl find                          // x24 = the connection's slot; or, if it has none:
@@ -309,23 +309,24 @@ tcp:    mov x16, x30
         // what we expect (`.Lopen`), w1 = C_NXT (`.Lmore`)
 .Lest:  str wzr, [x25, #P_ADV]
         ldp w1, w2, [x24, #C_NXT]        // C_NXT, C_SND
-        ldr w3, [x24, #C_ACK]
-        ldrb w0, [x24, #C_FLG]
+        ldp w3, w5, [x24, #C_ACK]        // C_ACK; w5 = C_ST, for `.Lnfin` (0 on port 80 too:
+        ldrb w0, [x24, #C_FLG]           // `.Lmake`)
         sub w7, w19, w1
-        add w5, w7, #0x10, lsl #12
-        lsr w8, w5, #17
+        add w8, w7, #0x10, lsl #12
+        lsr w8, w8, #17
         cbnz w8, .Lodd
-        sub w4, w20, w3                  // how much further than before
-        sub w2, w2, w3                   // how much there is to acknowledge
-        cmp w4, w2
+        subs w4, w20, w3                 // how much further than before (w8 for an ack that is
+        csinv w8, w23, wzr, ne           // not for all we sent: w23, which is not 0, it has an
+        sub w2, w2, w3                   // ACK, and its bit 2, RST, is clear; the same ack as
+        cmp w4, w2                       // before: all ones); how much there is to acknowledge
         b.hi .Loack
-        b.lo .Lak0
+        b.lo .Lak1
+        mov w8, #0                       // (all of it)
         tbz w0, #0, .Lnfin               // It has all we sent. If that includes our FIN, that
         tbz x20, #32, .Lfree             // was the connection
-        ldrb w5, [x24, #C_FL2]
-        tbnz w5, #1, .Lfree              // (F_FIN)
-.Lnfin: ldr w5, [x24, #C_ST]             // (0 on port 80 too: `.Lmake`)
-        cbz w5, .Lnhs
+        ldrb w6, [x24, #C_FL2]
+        tbnz w6, #1, .Lfree              // (F_FIN)
+.Lnfin: cbz w5, .Lnhs                    // (C_ST)
         ldr w5, [x24, #C_T0]             // It has our flight. The first time: how long that
         cbz w5, .Lrtt                    // took is the round trip R (the client answers a flight
         ldr w6, [x28, #TNOW]             // at once: it has its Finished to send), and the timer
@@ -342,10 +343,22 @@ tcp:    mov x16, x30
 .Lrtt:  ldrh w5, [x24, #C_LEN]           // (And if no record of its own is being put together,
         cbnz w5, .Lnhs                   // the handshake buffer can go to another)
         strh wzr, [x24, #C_HS]
-.Lnhs:  ubfx w5, w0, #F_DEFER_BIT, #1    // If that was an answer of several segments, its data
-        strb w5, [x25, #P_MORE]          // is acknowledged only now (P_MORE: 0 so far)
-        bic w0, w0, #F_DEFER
-        b .Lak1
+.Lnhs:  tbz w0, #F_DEFER_BIT, .Lak1      // If that was an answer of several segments, its data
+        add w0, w0, #0x100 - F_DEFER     // is acknowledged only now: no F_DEFER, and bit 8 of w0
+                                         // says so to `.Linord` (0 on every other way there)
+.Lak1:  str w20, [x24, #C_ACK]
+        str w4, [x25, #P_ADV]
+        bic w0, w0, #F_SYN
+        strb w0, [x24, #C_FLG]
+.Lak:   bl sm                            // w9 = 1: a response is on its way, which `.Ltx` sees
+        cset w9, cs                      // to; 0: none is. (w0 = C_FLG, still: `ckx`, `sm`; and
+        tbz w0, #0, .Lopen               // its bit 8, up to `.Linord`)
+        cbz w8, .Lquiet                  // Closed: nothing more is taken from the client. If it
+        tbnz w8, #2, .Lresend            // lacks something (our FIN at least) and asks, by
+        cbnz x22, .Lresend               // sending anything but a plain new ack, it gets that
+                                         // again
+.Lquiet: tbnz w9, #0, .Ltx               // Nothing to say. But if a response is on its way, the
+        b ecout                          // ack may have made room for more of it
 
         // Not this connection's segment as it stands: its sequence number is not where
         // the client's are (w8 != 0), or its ack is not for something we sent that is
@@ -381,21 +394,6 @@ tcp:    mov x16, x30
         mov w4, #0x10
         mov w2, #0
         b tcp_send
-.Lak0:  cmp w4, #0                       // (w8 = 0 so far, and w23 is not: it has an ACK; its bit
-        csinv w8, w23, w8, ne            // 2, RST, is clear. The same ack as before: all ones)
-.Lak1:  str w20, [x24, #C_ACK]
-        str w4, [x25, #P_ADV]
-        bic w0, w0, #F_SYN
-        strb w0, [x24, #C_FLG]
-.Lak:   bl sm                            // w9 = 1: a response is on its way, which `.Ltx` sees
-        cset w9, cs                      // to; 0: none is. (w0 = C_FLG, still: `ckx`, `sm`)
-        tbz w0, #0, .Lopen
-        cbz w8, .Lquiet                  // Closed: nothing more is taken from the client. If it
-        tbnz w8, #2, .Lresend            // lacks something (our FIN at least) and asks, by
-        cbnz x22, .Lresend               // sending anything but a plain new ack, it gets that
-                                         // again
-.Lquiet: tbnz w9, #0, .Ltx               // Nothing to say. But if a response is on its way, the
-        b ecout                          // ack may have made room for more of it
 .if E_DUP != 4
   .error "tcp.s (.Learly) makes E_DUP of bit 2 of w8"
 .endif
@@ -413,13 +411,13 @@ tcp:    mov x16, x30
 .Lhold: mov x1, x21                      // (what is left of the segment is kept: `oohold`)
         mov w2, w22
         b oohold
-.Lopen: negs w0, w7                      // how many of this segment's bytes we already have
+.Lopen: negs w2, w7                      // how many of this segment's bytes we already have
         b.mi .Learly
-        b.eq .Linord
-        cmp w0, w22
+        cmp w2, w22
         b.hi .Lold
-        b.lo .Ltrim
+        b.lo .Ltrim                      // (none: what it has is new, `.Ltrim` of nothing)
         tbnz w23, #0, .Ltrim             // (all of its data is old; a FIN after it is new)
+        cbz w2, .Linord                  // (none, and it has nothing: an ack, in order)
 .Lold:  cbz w22, .Lack                   // (a keep-alive probe: one byte back, no data)
         cbz w8, .Lack                    // Old data again. If the client lacks something of
                                          // ours, that is why; if not, an ack will do.
@@ -431,8 +429,8 @@ tcp:    mov x16, x30
         cbz x22, .Ltxs                   // now, went the other way)
         mov w1, #E_RTO | E_ACK
         b .Ltxs                          // (P_EV, which said nothing so far)
-.Ltrim: add x21, x21, x0                 // drop what we have, the rest is new
-        sub w22, w22, w0
+.Ltrim: add x21, x21, x2                 // drop what we have, the rest is new
+        sub w22, w22, w2
 
 .Lnew:  add x23, x28, #OB                // x23 = end of our answer
 .Lmore: add w0, w1, w22                  // w22 new bytes at x21, in order (w1 = C_NXT, as
@@ -538,10 +536,9 @@ tcp:    mov x16, x30
         strb w1, [x25, #P_FL]
         ret
 
-.Linord: cbnz x22, .Lnew
-        tbnz w8, #2, .Lresend            // (no data: an ack. The same ack twice with something
-        ldrb w0, [x25, #P_MORE]          // outstanding: a segment of ours is missing)
-        cbz w0, .Lquiet
+.Linord: tbnz w8, #2, .Lresend           // (no data: an ack. The same ack twice with something
+        tbz w0, #8, .Lquiet              // outstanding: a segment of ours is missing. Bit 8 of
+                                         // w0, `.Lnhs`: data of its own waits for our ack)
 .Lack:  tbnz w9, #0, .Ltxa               // An ack will do: with a response that is on its way,
                                          // or by itself
         bl .Lnofin
@@ -690,8 +687,7 @@ tcp:    mov x16, x30
         cbnz w1, .Lrtx                   // (After a loss: its ack has moved on, but not to the
                                          // end of what was on its way then, and nothing has been
                                          // sent since: what it asks for now was lost as well)
-.Lclr:  bic w20, w20, #F_DUP3
-        strb w20, [x24, #C_FLG]
+.Lclr:  bic w20, w20, #F_DUP3            // (C_FLG is written at `.Lpl`, where all of this ends)
         ldrb w7, [x24, #C_CW]            // The ack moved on, and nothing seems lost: more may
         mul w5, w7, w23                  // be on its way. As long as nothing ever was lost, and
         lsr w5, w5, #16                  // less than 64 KB may be: as many segments more as
@@ -739,7 +735,6 @@ tcp:    mov x16, x30
         cmp w20, #F_DUP3
         b.hs .Ltook
         add w20, w20, #F_DUP
-        strb w20, [x24, #C_FLG]
         cmp w1, w23, lsl #1
         b.ls .Lloss
         cmp w20, #F_DUP3
@@ -752,9 +747,10 @@ tcp:    mov x16, x30
         orr w0, w0, #F_CA
         bfi w0, w3, #8, #8
         strh w0, [x24, #C_FL2]
-.Lrtx:  orr w20, w20, #F_DUP3            // (w20 = C_FLG, w4 = C_ACK: as `.Ltx` read them, or
-        strb w20, [x24, #C_FLG]          // wrote them)
-        bl sendseg                       // (the segment that begins with sequence number w4)
+.Lrtx:  orr w20, w20, #F_DUP3            // (w20 = C_FLG as it will be, `.Lpl`: of the slot's,
+        bl sendseg                       // `sendseg` asks for F_CLOSED and F_DEFER only, which
+                                         // are as they were; w4 = C_ACK, as `.Ltx` read it: the
+                                         // segment that begins with that sequence number)
 
 .if C_CW - C_FL2 != 1 || OO_LEN - OO_SEQ != 4
   .error "tcp.s reads and writes these in pairs"
@@ -781,16 +777,16 @@ tcp:    mov x16, x30
         b.mi .Lpl                        // ack before it asks again.)
         tbnz w20, #0, .Lpl
         orr w20, w20, #F_DEFER
-        strb w20, [x24, #C_FLG]
-.Lpl:   cmp w20, #F_DUP3                 // (While the client lacks something that was on its
+.Lpl:   strb w20, [x24, #C_FLG]          // (C_FLG, with all that was said of it since `.Ltx`.)
+        cmp w20, #F_DUP3                 // While the client lacks something that was on its
         b.hs .Lpa                        // way, nothing new goes: so its ack says when it has
-.Lpl1:  ldr w4, [x24, #C_SND]            // it all. `sendrun` leaves C_FLG alone.)
-        subs w3, w4, w21
+.Lpl1:  ldr w4, [x24, #C_SND]            // it all. (`sendrun` leaves C_FLG alone.)
+        subs w1, w4, w21                 // (minus w1 is left of it)
         b.pl .Lpd                        // (all of it has gone)
         subs w3, w4, w22
         b.pl .Lpa                        // (the client takes no more for now)
-        sub w1, w21, w4                  // Minus w3 more it takes. A record goes whole or not at
-        cmn w1, w3                       // all, and none that would reach further: a client
+        cmp w1, w3                       // Minus w3 more it takes. A record goes whole or not at
+                                         // all, and none that would reach further: a client
 .ifdef TSO
 .ifdef OURIP6                            // need not take a segment that does (Linux drops it
         ldrb w0, [x25, #12]              // whole), and then it is lost where nothing was. So:
@@ -799,7 +795,7 @@ tcp:    mov x16, x30
 .else                                    // the client takes one (which its next ack says, or
         ldrb w0, [x28, #TSO]             // `tqrun` asks).
 .endif                                   // Where the card cuts frames for us (w0 is not 0: it
-        b.ls 2f                          // cuts what goes the way this frame came: the bit of
+        b.hs 2f                          // cuts what goes the way this frame came: the bit of
         cmn w3, w23                      // TSO that the frame's 13th byte names, os.s), a
         b.hi .Lpa                        // frame should be worth it. If what may go now is
         cbz w0, 2f                       // less than a third of what may be on its way at all,
@@ -811,7 +807,7 @@ tcp:    mov x16, x30
 2:      bl sendrun                       // (from w4 = C_SND on; w0)
         b .Lpl1
 .else
-        ccmn w3, w23, #0, hi             // need not take a segment that does (Linux drops it
+        ccmn w3, w23, #0, lo             // need not take a segment that does (Linux drops it
         b.hi .Lpa                        // whole), and then it is lost where nothing was. So:
         bl sendrun                       // the rest of the response if it takes all of that; if
         b .Lpl1                          // not, a segment's worth at least, or it waits until

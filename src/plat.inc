@@ -1,16 +1,21 @@
-// plat.inc: hardware addresses for BCM2711 (Pi 4, VIRT=0) vs QEMU virt (VIRT=1; and HZ=1
-// on a Hetzner server: the same machine under KVM, its cards on PCIe), and macros.
+// plat.inc: hardware addresses for QEMU virt (VIRT=1; and HZ=1 on an ARM64 server: the same
+// machine under KVM, its cards on PCIe) vs BCM2711 (Pi 4, VIRT=0), and macros.
 
 .if VIRT
   .equ UART,    0x09000000          // PL011
   .equ VIRTIO,  0x0a000000          // virtio-mmio slots (0x200 each)
   .equ ECAM,    0x4010000000        // PCIe configuration: bus << 20 | device << 15 | function << 12
 .else
-  .equ MBOX,    0xfe00b880          // VideoCore mailbox 0
-  .equ PM_BASE, 0xfe100000          // watchdog / power management (PM_RSTC=0x1c, PM_WDOG=0x24)
-  .equ RNG200,  0xfe104000          // iproc-rng200 hardware RNG
-  .equ UART,    0xfe201000          // PL011 (UART0)
-  .equ GENET,   0xfd580000          // BCM2711 GENET v5 Gigabit Ethernet MAC
+.if TEST                            // (make test, the Pi's image: QEMU's virt has none of these
+  .equ DEVS,    0xa0000000          // devices. There each is so much lower: RAM that nothing else
+.else                               // uses, and test/unit.py reads and writes it as the device
+  .equ DEVS,    0                   // would: test_genet.)
+.endif
+  .equ MBOX,    0xfe00b880 - DEVS   // VideoCore mailbox 0
+  .equ PM_BASE, 0xfe100000 - DEVS   // watchdog / power management (PM_RSTC=0x1c, PM_WDOG=0x24)
+  .equ RNG200,  0xfe104000 - DEVS   // iproc-rng200 hardware RNG
+  .equ UART,    0xfe201000 - DEVS   // PL011 (UART0)
+  .equ GENET,   0xfd580000 - DEVS   // BCM2711 GENET v5 Gigabit Ethernet MAC
   .equ SPIN,    0xd8                // firmware stub: core n spins on [SPIN + 8*n]
   .equ PM_RSTC, 0x1c                // (off PM_BASE) reset control
   .equ PM_WDOG, 0x24                // (off PM_BASE) watchdog: ticks of 1/65536 s

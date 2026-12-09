@@ -144,7 +144,6 @@ drain:  ldr x16, [x28, #VRX]             // queue 0: its megabyte, the used ring
         add w5, w3, w7
         cmp w6, w5, uxth
         b.ne 1b
-        mov w17, #0                      // (queue 0)
         b vtell                          // (its ret is ours)
 
 // txbuf: x19 = where to build the next frame to send (2036 bytes; the 12 in front are the
@@ -173,7 +172,7 @@ txbuf:
         ldr w16, [x28, #VTXK]
         sub w19, w17, w19
         add w19, w19, w16                // those the device has - N:
-        tbz w19, #15, 3f                 // below zero unless it has them all
+        tbz w19, #15, txfull             // below zero unless it has them all
         bic w17, w17, w16                // buffer = descriptor = ring place
         ldr x19, [x28, #VTXB]
         add x19, x19, x17, lsl #11
@@ -182,13 +181,7 @@ txbuf:
         bfxil x17, x19, #7, #13          // queue's megabyte, Q_DESC + 16 i for Q_BUF + 2048 i)
 .endif
         ret
-3:      stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
-        mov x19, x30                     // device hears of what is queued (some other
-        mov w17, #1                      // processor's too, which may not have said yet;
-        bl txnow                         // queue 1)
-        mov x30, x19
-txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`,
-        b bdrain                         // by way of the frames that have come)
+        // (txfull, where it must wait: at the file's end)
 
 // txgo: queues the frame of x2 bytes (below 2^32) at x19, where `txbuf` said, and the queue
 // is free for the next (TXLOCK). It goes out with `txkick`. Keeps the flags and every
@@ -218,32 +211,41 @@ txgo:
         add w17, w17, #1
         dmb ishst
         strh w17, [x16, #Q_AVAIL + 2]
-        mov w17, #1
-        strb w17, [x28, #TXK]
+        str w26, [x28, #TXK]             // (not 0: x26 is SHARED into its block; a test's lies below 4 GiB)
         stlr wzr, [x26]                  // TXLOCK (see `txbuf`)
         ret
 
 // txkick: tells the device that there are frames to send, if this processor has queued
-// some that it has not told it about (TXK = 1) and the device wants to be told. That costs
-// more than all else we do for a frame, so `poll` does it when nothing more has come, and
-// every 32 frames, not for every one. (txnow: whether we have or not; w17 = 1.)
+// some that it has not told it about (TXK is not 0) and the device wants to be told. That
+// costs more than all else we do for a frame, so `poll` does it when nothing more has come,
+// and every 32 frames, not for every one. (txnow: whether we have or not.)
 // Keeps the flags (`poll` counts on that) and every register but x16, x17.
 .if TEST
 vtxkick:
 .else
 txkick:
 .endif
-        ldrb w17, [x28, #TXK]            // 1: which is queue 1's number too
+        ldr w17, [x28, #TXK]
         cbz w17, 9f
-txnow:  strb wzr, [x28, #TXK]
+txnow:  str wzr, [x28, #TXK]
         ldr x16, [x28, #VTX]
         // falls through
 
-// vtell: the device hears that queue w17 (x16 = its megabyte) has more for it, unless its
-// used ring's flags say that it looks by itself. Clobbers x16; keeps the flags.
+// vtell: the device hears that the queue whose megabyte is x16 has more for it, unless its
+// used ring's flags say that it looks by itself. Which queue: the megabyte's number says,
+// 0 or 1 (`nicinit`: the block is 2 MiB-aligned). Clobbers x16, x17; keeps the flags.
 vtell:  dmb ish                          // (what we wrote is there before we read what it says)
-        ldrh w16, [x16, #Q_USED]
-        tbnz w16, #0, 9f                 // NO_NOTIFY
+        ldrh w17, [x16, #Q_USED]
+        tbnz w17, #0, 9f                 // NO_NOTIFY
+        ubfx x17, x16, #20, #1
         ldr x16, [x28, #VREG]
         str w17, [x16, #0x50]            // QueueNotify
 9:      ret
+
+        // (`txbuf`, where it must wait)
+txfull: stlr wzr, [x26]                  // No room: the queue is free while we wait, and the
+        mov x19, x30                     // device hears of what is queued (some other
+        bl txnow                         // processor's too, which may not have said yet)
+        mov x30, x19
+txwait: sub x30, x30, #4                 // (back to the caller's `bl txbuf`, by way of the
+        bdrainm                          // frames that have come: `bdrain`, poll.s, is here)

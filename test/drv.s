@@ -40,7 +40,9 @@
         str w0, [x26, #MYIP]             // given 10.0.2.15, as the tests expect)
 .endif
         bl shaconst
+.ifndef CRYPTO
         bl sboxinit
+.endif
         bl ecinit
         movz x19, #0x4200, lsl #16
         movz x20, #0x4300, lsl #16
@@ -263,6 +265,7 @@ tnic:   stp x29, x30, [sp, #-48]!
         add x25, x28, #FR_OFF
         ldp x29, x30, [sp], #48
         ret
+.endif
 // tset: a number of its own in each of x0-x15, x18, x29, and in the flags. tfl, tchk: x23
 // counts the flags, and those registers, that no longer have it, and x19 if it is not what
 // x24 says (they clobber x16, x17).
@@ -289,7 +292,6 @@ tchk:   mov x16, #0x5a00
         cmp x19, x24
         cinc x23, x23, ne
         ret
-.endif
 
 // tregs: the routine x7 with x0-x6 and x19-x24 as they are; then x0-x6 and x19-x22 as it
 // left them go to the 88 bytes at x23 (which it must keep; x0 and the flags are the call's).
@@ -329,8 +331,8 @@ tpick:  str x30, [sp, #-16]!
 2:      mov x0, x12
         ldr x30, [sp], #16
         ret
-// The card's sending, for tests (in a test build virtio.s calls its own `vtxbuf`, `vtxgo`,
-// `vtxkick`, and these stand in their place). Where a test has put a place for frames at
+// The card's sending, for tests (in a test build virtio.s, or genet.s, calls its own `vtxbuf`,
+// `vtxgo`, `vtxkick`, and these stand in their place). Where a test has put a place for frames at
 // TXV: `txbuf`: x19 = the next frame's place: 8 bytes past where the qword at TXV points.
 // `txgo`: the frame's length goes into those 8 bytes, and the next frame's place is 2 KiB
 // on. All three leave junk in x16, x17 and the flags (what the real ones may). Where the
@@ -781,7 +783,9 @@ tp1:    mov x20, x0
         movz x26, #0x4120, lsl #16
         ldp x25, x0, [x20, #16]
         mov sp, x0
+.ifndef CRYPTO
         bl sboxinit
+.endif
         ldr x0, [x20, #32]
         blr x0
         mov x0, #-1
@@ -899,3 +903,245 @@ trw:    mov x23, x30
         cmp x19, x1
         b.ls 1b
         ret x23
+
+.if !VIRT
+// --- For test_genet (unit.py): the Pi's card (src/genet.s). Its registers are RAM here
+// (plat.inc), and the card is unit.py between the calls, or the second processor. ---
+// t89: the routine x6 with x8 = x4 and x9 = x5 (what `nicinit` has there for `gtab` and
+// `mdio`; x0-x3 as they are); then x4, x5 = what it left in x8, x9.
+t89:    str x30, [sp, #-16]!
+        mov x8, x4
+        mov x9, x5
+        blr x6
+        mov x4, x8
+        mov x5, x9
+        ldr x30, [sp], #16
+        ret
+// tx26: the routine x6 with x26 = x5, and all else as it is. (A real start has x26 SHARED
+// into the first processor's BSS, and the card's block behind that BSS: start.s. Here x26
+// is a block's first byte, which hides what a routine makes of x26's low bits.)
+tx26:   stp x26, x30, [sp, #-16]!
+        mov x26, x5
+        blr x6
+        ldp x26, x30, [sp], #16
+        ret
+// tsend: a frame goes out as a caller sends one: `txbuf`, the x2 bytes at x0 put where it
+// said, `txgo` (the card's own: TXV is 0). x0 = how often one of the two did not keep a
+// register (`tset`, `tchk`: x0-x15, x18, x29, and `txgo` x19), x1 = where `txbuf` said.
+tsend:  stp x29, x30, [sp, #-48]!
+        stp x23, x24, [sp, #16]
+        stp x0, x2, [sp, #32]
+        mov x23, #0
+        bl tset
+        bl txbuf                         // (which may wait, and so may `txgo`: back to its `bl`)
+        mov x24, x19
+        bl tchk
+        ldp x1, x2, [sp, #32]
+        mov x0, x19
+        bl copy
+        bl tset
+        ldr x2, [sp, #40]
+        bl txgo
+        ldr x16, [sp, #40]
+        cmp x2, x16
+        cinc x23, x23, ne
+        add x2, x0, #2
+        bl tchk
+        mov x0, x23
+        mov x1, x24
+        ldp x23, x24, [sp, #16]
+        ldp x29, x30, [sp], #48
+        ret
+// Two processors (QEMU -smp 2): the second is the card, where a test needs one that does
+// something by itself. What they share, at x20 (qwords; the first five as `tp1` has them):
+//   +0 not 0: the card stops (the first one's word)   +8 -1: it has (`tp1`)
+//   +16 its x25, +24 its sp, +32 its routine: tgcard
+//   +40 -> TDMA's two counts (frames sent | put in), +48 -> RDMA's (put in | taken out)
+//   +56 -> the transmit descriptors, +64 -> MDIO_CMD
+//   +72 -> what the PHY says: a halfword for each read, in the order the reads come
+//   +80 -> where each command to the PHY is noted as it came (dwords)
+//   +88 -> how many frames the card sends each time it finds the ring full (bytes; 0: 256)
+//   +96 -> where each frame it sends is noted: its descriptor's first word, and of its
+//          bytes the sum s = 33 s + byte (dwords)
+//   +104 frames that are still to come in: one each time the ring is full
+//   +112 how often it was
+//   +120 not 0: the lock is another's until the first has waited for it (0 again: it has)
+//   +128 TDMA's producer index when that lock was given back
+//   +136 -> the firmware's mailbox (0: none): its status at 0x18, where it reads at 0x20,
+//           where it answers at 0; +144 -> what it answers: eight bytes each time
+// tgon (x0 = that): the card starts. tgoff (x0 = that): it stops, and has when this returns.
+// tgcard: a command to the PHY that says START_BUSY is noted and done: a read gets its 16
+// bits, and START_BUSY is off. When all 256 transmit buffers are the card's (which is when
+// the first processor can only wait): it takes the transmit lock, which must be there to
+// take then, and keeps it for a while, so the first one waits for that too; a frame comes
+// in meanwhile (RDMA's count: the test has put it there), and the card waits until the
+// first has taken it out, which only `bdrain` does there; then it sends as many frames as
+// the script says, each as its descriptor and its buffer are at that time. And +120: the
+// lock is taken (by the test) while there is room: a frame comes in, and only when the
+// first has taken that out, so it waits, is the lock free again; +128 = what the first
+// had put in by then. And the firmware, where the test says its mailbox is full and
+// empty (bits 31 and 30 of the status): it is full for a while, and loses what is written
+// to it then; once a message is there (not 0), it stays empty for a while more, though
+// what would be the answer can be read; then it has an answer that is not to this message
+// for a while; and then the answer to it, which is only then in the message.
+tgon:   mov x20, x0
+        adr x1, tgcard
+        str x1, [x20, #32]
+        b tp1on
+tgoff:  mov x1, #1
+        stlr x1, [x0]
+        add x1, x0, #8
+1:      ldar x2, [x1]
+        cbz x2, 1b
+        ret
+.macro tgwait
+        mov w2, #0x80000
+77:     subs w2, w2, #1
+        b.ne 77b
+.endm
+tgcard: ldp x21, x22, [x20, #40]
+1:      ldar x0, [x20]
+        cbnz x0, 9f
+        ldr x3, [x20, #136]              // the firmware's mailbox, where the test has one
+        cbz x3, 16f
+        ldr w0, [x3, #0x18]
+        tbz w0, #31, 14f                 // full: for a while (what is written to it then is
+        tgwait                           // lost), and then no more
+        str wzr, [x3, #0x20]
+        and w0, w0, #~(1 << 31)
+        str w0, [x3, #0x18]
+14:     tbz w0, #30, 16f                 // empty: until a message has been written, and for
+        ldr w1, [x3, #0x20]              // a while after that, whatever may be read there
+        cbz w1, 16f                      // (the word that came)
+        str w1, [x3]
+        tgwait
+        mvn w2, w1
+        str w2, [x3]
+        str wzr, [x3, #0x18]             // then an answer is there, but to something else,
+        tgwait
+        and x4, x1, #0x7ffffff0          // and then the one to this: in the message (which
+        ldr x5, [x20, #144]              // is where the word says, less the channel and bit
+        ldr x6, [x5], #8                 // 31: this machine's memory has bit 30), at 20, the
+                                         // next eight bytes of the test's; here the word
+        str x5, [x20, #144]
+        stur x6, [x4, #20]
+        str w1, [x3]
+16:     ldr x3, [x20, #64]               // the PHY
+        ldr w0, [x3]
+        tbz w0, #29, 3f
+        ldr x1, [x20, #80]
+        str w0, [x1], #4
+        str x1, [x20, #80]
+        tbz w0, #27, 2f                  // (2 << 26: a read)
+        ldr x1, [x20, #72]
+        ldrh w2, [x1], #2
+        str x1, [x20, #72]
+        bfi w0, w2, #0, #16
+2:      and w0, w0, #~(1 << 29)
+        str w0, [x3]
+3:      ldr x0, [x20, #120]              // the lock is another's (the test has written it so)
+        cbz x0, 13f
+        ldr w0, [x22]                    // while there is room: a frame comes in,
+        add w1, w0, #1
+        bfxil w0, w1, #0, #16
+        str w0, [x22]
+12:     ldar x0, [x20]                   // (the test is over, and nobody ever waited)
+        cbnz x0, 9f
+        ldp w0, w1, [x22]                // and when the first has taken it out, which it
+        eor w0, w0, w1                   // does only where it waits,
+        tst w0, #0xffff
+        b.ne 12b
+        ldr w0, [x21, #4]                // what it has put in so far is noted,
+        str x0, [x20, #128]
+        str xzr, [x20, #120]
+        stlr wzr, [x26]                  // and the lock is free
+13:     ldp w0, w1, [x21]                // the transmit ring: sent | put in
+        sub w1, w1, w0
+        and w1, w1, #0xffff
+        cmp w1, #256
+        b.ne 1b
+        ldr x0, [x20, #112]
+        add x0, x0, #1
+        str x0, [x20, #112]
+4:      ldaxr w0, [x26]                  // TXLOCK
+        cbnz w0, 4b
+        stlxr w0, w26, [x26]
+        cbnz w0, 4b
+        ldr x0, [x20, #104]
+        cbz x0, 5f
+        sub x0, x0, #1
+        str x0, [x20, #104]
+        ldr w0, [x22]                    // (16 bits of count; what is above them stays)
+        add w1, w0, #1
+        bfxil w0, w1, #0, #16
+        str w0, [x22]
+5:      mov w0, #0x8000
+6:      subs w0, w0, #1
+        b.ne 6b
+        stlr wzr, [x26]
+7:      ldp w0, w1, [x22]                // until the first has taken it out
+        eor w0, w0, w1
+        tst w0, #0xffff
+        b.ne 7b
+        ldr x4, [x20, #88]
+        ldrb w5, [x4], #1
+        str x4, [x20, #88]
+        cbnz w5, 8f
+        mov w5, #256
+8:      ldr w0, [x21]                    // the next to send: its descriptor,
+        and w1, w0, #0xff
+        add w1, w1, w1, lsl #1
+        ldr x2, [x20, #56]
+        add x2, x2, x1, lsl #2
+        ldp w6, w7, [x2]                 // its length and flags; its buffer
+        lsr w8, w6, #16
+        mov w9, #0
+        cbz w8, 11f
+10:     ldrb w10, [x7], #1
+        add w9, w9, w9, lsl #5
+        add w9, w9, w10
+        subs w8, w8, #1
+        b.ne 10b
+11:     ldr x1, [x20, #96]
+        stp w6, w9, [x1], #8
+        str x1, [x20, #96]
+        add w1, w0, #1
+        bfxil w0, w1, #0, #16
+        str w0, [x21]
+        subs w5, w5, #1
+        b.ne 8b
+        b 1b
+9:      ret
+// tgtwo (x0 = what they share, x1 = a list): both processors send at once, each the frames
+// of its own list (where | bytes, a pair of qwords each, until 0) by `tsend`, and each from
+// memory of its own, as on the Pi: +40 -> the second one's list, +48 its x28 (where CPUN
+// is not 0: its `bdrain` does nothing), +56 how often it found a register not kept.
+// x0 = how often the first did.
+tgtwo:  stp x29, x30, [sp, #-16]!
+        mov x20, x0
+        mov x21, x1
+        adr x1, tgw2
+        str x1, [x20, #32]
+        bl tp1on
+        bl tgw
+        add x1, x20, #8
+1:      ldar x2, [x1]                    // until the second is done too
+        cbz x2, 1b
+        ldp x29, x30, [sp], #16
+        ret
+tgw2:   ldp x21, x28, [x20, #40]
+        mov x24, x30
+        bl tgw
+        str x0, [x20, #56]
+        ret x24
+tgw:    str x30, [sp, #-16]!
+        mov x22, #0
+1:      ldp x0, x2, [x21], #16
+        cbz x0, 2f
+        bl tsend
+        add x22, x22, x0
+        b 1b
+2:      mov x0, x22
+        ldr x30, [sp], #16
+        ret
+.endif

@@ -63,15 +63,13 @@ xdh:    mov x16, x30
         sbfx x6, x6, #0, #1              // all ones: they change places
         dup v2.2d, x6
         add x7, x21, #V_X
-3:      ldp q0, q1, [x7]
-        ldp q3, q4, [x7, #64]
-        ldp q5, q6, [x7, #64]            // (read twice: what each becomes is of the other)
+3:      ldr q0, [x7]                     // (16 bytes at a time)
+        ldr q3, [x7, #64]
+        ldr q5, [x7, #64]                // (read twice: what each becomes is of the other)
         bit v3.16b, v0.16b, v2.16b
-        bit v4.16b, v1.16b, v2.16b
         bit v0.16b, v5.16b, v2.16b
-        bit v1.16b, v6.16b, v2.16b
-        stp q3, q4, [x7, #64]
-        stp q0, q1, [x7], #32
+        str q3, [x7, #64]
+        str q0, [x7], #16
         tbnz x7, #6, 3b                  // (X Y are the upper half of 128 bytes at a multiple of that)
         add x19, x27, #X_STEP25519 - robase
         bl vm
@@ -138,11 +136,9 @@ sign:   mov x16, x30
         str w23, [x28, #POOLN]
         add x1, x28, #POOL
         add x1, x1, x23, lsl #7
-        ld1 {v0.16b-v3.16b}, [x1], #64   // T1 = X of k G, T2 = 1 / Z, T3 = R^2 / k
-        ldp q4, q5, [x1]
-        add x0, x21, #V_T1
-        st1 {v0.16b-v3.16b}, [x0], #64
-        stp q4, q5, [x0]
+        add x0, x21, #V_T1               // T1 = X of k G, T2 = 1 / Z, T3 = R^2 / k
+        mov x2, #96
+        bl copy
         add x20, x28, #FP256
         add x19, x27, #X_FIN - robase
         bl vm                            // X = r
@@ -164,9 +160,9 @@ rand:
 .else
         add x5, x26, #RNGL               // One generator for all the processors: it is ours
 1:      ldaxr w6, [x5]                   // for a draw (RNGL: taken and given back as TXLOCK
-        cbnz w6, 1b                      // is, `txbuf`: what the one before us took is gone
-        stlxr w6, w26, [x5]              // when we look, and no two get the same bits, which
-        cbnz w6, 1b                      // as nonces would give the key away)
+        cbnz w6, 1b                      // is: `txbuf`, `txgo`. What the one before us took is
+        stlxr w6, w26, [x5]              // gone when we look, and no two get the same bits,
+        cbnz w6, 1b                      // which as nonces would give the key away)
   .if HZ
         vdraw                            // (vpci.s: virtio-rng's buffer)
   .else
@@ -266,28 +262,26 @@ stock:  mov x16, x30
 // field's scalar: E, KD) of the 16 entries of window i of the table at x23 (TABE, TABP),
 // each as the program at x19 adds one (MADDED, MADD256; x19 is behind it after). Clobbers
 // x23, v0-v14 and what `vm` does. Of a window all 16 entries are read, and of each one
-// every byte is taken or left (by a mask that is all ones for the one wanted): which one it
+// every byte is taken or left (by a mask that is all zeros for the one wanted): which one it
 // was shows neither in time nor in what the cache holds. An entry is 128 bytes, of which 96
 // count; a table is 128 KiB from a multiple of that: where x23 is says which window it is.
 comb:   stp x30, x19, [sp, #-16]!        // (as `vm` keeps x30, and the program behind it)
-        movi v1.16b, #0xff
+        movi v1.16b, #0xf0
 1:      ldr x19, [sp, #8]
-        ubfx x8, x23, #15, #2            // i / 16: the limb,
-        ldr x3, [x20, x8, lsl #3]
-        lsr x8, x23, #9                  // 4 i (and more, of which a shift takes no notice)
-        lsr x3, x3, x8
-        and w3, w3, #15
-        dup v0.4s, w3                    // how many entries until the one wanted
-2:      cmeq v2.4s, v0.4s, #0
-        add v0.4s, v0.4s, v1.4s
+        ubfx x8, x23, #12, #5            // i / 2: the byte the nibble is in,
+        ldrb w3, [x20, x8]
+        dup v0.16b, w3                   // how many entries until the one wanted: a byte's low
+        mvn v1.16b, v1.16b               // four bits, or its high four for an odd i
+2:      cmtst v2.16b, v0.16b, v1.16b     // (zeros in v2: this one)
+        add v0.16b, v0.16b, v1.16b       // (15, or 15 times 16: one less in those four)
         ld1 {v3.16b-v6.16b}, [x23], #64
         ldp q7, q8, [x23], #64
-        bit v9.16b, v3.16b, v2.16b
-        bit v10.16b, v4.16b, v2.16b
-        bit v11.16b, v5.16b, v2.16b
-        bit v12.16b, v6.16b, v2.16b
-        bit v13.16b, v7.16b, v2.16b
-        bit v14.16b, v8.16b, v2.16b
+        bif v9.16b, v3.16b, v2.16b
+        bif v10.16b, v4.16b, v2.16b
+        bif v11.16b, v5.16b, v2.16b
+        bif v12.16b, v6.16b, v2.16b
+        bif v13.16b, v7.16b, v2.16b
+        bif v14.16b, v8.16b, v2.16b
         tst x23, #0x7ff
         b.ne 2b
         st1 {v9.16b-v12.16b}, [x21]      // E0-E2 = the entry

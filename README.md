@@ -1,26 +1,35 @@
 # k15-arm
 
 [k15](https://github.com/FileSherlock/k15), the 15 KB bare-metal HTTPS operating system,
-ported to the Raspberry Pi 4 (BCM2711, Cortex-A72, ARMv8.0-A without crypto extensions).
-Hand-written AArch64 assembly: TCP, TLS 1.3 (X25519, ECDSA P-256, AES-128-GCM) and a
-static site, in about 12 KB.
+ported to AArch64: hand-written assembly for TCP, TLS 1.3 (X25519, ECDSA P-256,
+AES-128-GCM) and a static site, in about 12 KB.
 
-Status: serves in QEMU (`-M virt`), and on Hetzner Cloud ARM64 servers (`PLAT=hz`: a CAX,
-which is QEMU's virt under KVM on Neoverse-N1 cores; started by kexec from its Linux).
-Not yet run on a real Pi 4. What k15 has: up to four cores (frames go to 1, 2 or 4 of
-them); IPv4 (its address by DHCP, or built in); IPv6 (TCP and neighbour discovery) for an
-image that is built with an address for it, `IP6=`; and, where the card can cut a frame
-of up to 64 KiB into segments (TSO: virtio, so in QEMU and on Hetzner; the Pi's cannot),
-large responses go out that way.
+Targets AArch64 virtual machines (`PLAT=virt`, the default: QEMU `-M virt` with virtio-net)
+and ARM64 cloud servers (`PLAT=hz`: Hetzner Cloud CAX, QEMU's virt under KVM on Neoverse-N1
+cores, virtio over PCIe). Up to four cores (frames go to 1, 2 or 4 of them); IPv4 (its
+address by DHCP, or built in); IPv6 (TCP and neighbour discovery) for an image built with
+`IP6=`; TSO up to 64 KiB where the card cuts frames into segments (`make NOTSO=1` builds
+without, 352 to 404 bytes less); and either pure ARMv8.0-A software crypto or the cores'
+AES, PMULL and SHA2 instructions (`CRYPTO=1`, the default for `PLAT=hz`). The `PLAT=hz`
+image can be started from Linux by kexec, and is also an EFI application that UEFI firmware
+starts directly from a disk (`EFI=1 tools/run-hz.sh` in QEMU; `CRYPTO` and the EFI entry
+have not yet been run on a cloud server).
 
-| Pi 4 image (code + data, bytes) |                |
-|---------------------------------|----------------|
-| with its address built in       | 11,312 + 1,024 |
-| asking for one by DHCP          | 11,808 + 1,064 |
-| and with IPv6                   | 12,348 + 1,092 |
+| image (code + data, bytes) | `PLAT=virt`    | `virt`, `CRYPTO=1` | `PLAT=hz`      |
+|----------------------------|----------------|--------------------|----------------|
+| with its address built in  | 11,232 + 928   | 10,824 + 912       | 11,548 + 916   |
+| asking for one by DHCP     | 11,728 + 976   | 11,320 + 960       | 12,044 + 964   |
+| and with IPv6              | 12,308 + 1,004 | 11,900 + 988       | 12,624 + 984   |
 
-The QEMU and Hetzner images have TSO, which is 368 to 412 bytes of code; `make NOTSO=1`
-builds them without.
+`PLAT=hz` includes the UEFI header and entry and turns off GICv3 LPIs left behind by kexec
+(360 bytes in all), and seals and hashes with the cores' own instructions, which is 408
+bytes of code and 16 of data less than software crypto (`make PLAT=hz CRYPTO=0`:
+11,956 + 932, 12,452 + 980, 13,032 + 1,000).
+
+An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,120 + 1,048, 11,616 + 1,096,
+12,152 + 1,120) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
+extensions, `GENET` v5 Ethernet without TSO); its driver is unit-tested against RAM-backed
+registers in `make test`, but the image has not been run on a physical Pi 4.
 
 ## Build
 
@@ -28,10 +37,11 @@ Needs `aarch64-linux-gnu-` binutils, Python 3 with `cryptography`, and a checkou
 [k15](https://github.com/FileSherlock/k15) next to this one (`../k15`, or `K15=`).
 
 ```bash
-make IP=192.168.1.50 NAME=example.org SITE=www   # -> build/kernel8.img for the Pi 4
-make IP=192.168.1.50 IP6=2001:db8::50 NAME=example.org   # the same, on IPv6 as well
-make PLAT=virt B=build-virt                      # the QEMU image
-make PLAT=hz IP=203.0.113.7 NAME=203.0.113.7 CERT=cert-hz   # -> build-hz/, for the server
+make                                             # -> build-virt/kernel8.img (QEMU virt, DHCP)
+make CRYPTO=1                                    # the same, with AES, PMULL and SHA2 instructions
+make IP=10.0.2.15 IP6=fd00:15::15 NAME=example.org SITE=www   # built-in IPv4 + IPv6
+make PLAT=hz IP=203.0.113.7 NAME=203.0.113.7 CERT=cert-hz     # -> build-hz/, for an ARM64 server
+make PLAT=rpi4 IP=192.168.1.50 NAME=example.org  # -> build/kernel8.img for a Pi 4 (untested)
 ```
 
 Without `IP=` the image asks a DHCP server for its address, and asks to keep it when half
@@ -43,22 +53,14 @@ its lease is over. With it the address is built in, and the image has nothing of
 ```bash
 tools/run.sh             # QEMU: https://127.0.0.1:8443/, http://127.0.0.1:8080/
 python3 tools/smoke.py   # end-to-end check, from another terminal
-make test                # unit tests in QEMU
+make test                # unit tests in QEMU (eight images, 80 s; includes GENET on RAM registers)
 tools/run.sh -smp 4      # four processors (tools/run-hz.sh takes it too)
 unshare -Urn tools/tap.sh python3 tools/tsocheck.py   # on a tap: does the card get frames to cut?
 unshare -Urn tools/dhcptest.sh   # the DHCP client (of an image without IP=), over tap
 tools/run-hz.sh          # the hz image in QEMU as the server has it: 127.0.0.1:9443, :9080
+EFI=1 tools/run-hz.sh    # the same image, started by UEFI firmware (AAVMF) from a disk (tools/efidisk.py)
+python3 tools/lpicheck.py   # the hz image leaves the interrupt controller's ITS and LPIs off
 HZ=203.0.113.7 tools/hz.sh   # the hz image on that server (kexec, as root over ssh), then checks
-```
-
-On a Pi 4: copy `start4.elf`, `fixup4.dat` and `bcm2711-rpi-4-b.dtb` from
-[raspberrypi/firmware](https://github.com/raspberrypi/firmware) `boot/` and
-`build/kernel8.img` to a FAT32 SD card, with a `config.txt` of:
-
-```
-arm_64bit=1
-kernel=kernel8.img
-enable_uart=1
 ```
 
 On Hetzner Cloud: a CAX server (ARM64) with Debian and your SSH key for root.
@@ -70,6 +72,14 @@ whether it was Linux or the image is not known. `hz.sh` says so after 90 seconds
 and a new start bring it back.)
 `tools/hzload.sh` asks it from a second server in the same location, and `tools/armfree.py`
 says whether Hetzner (or Oracle) has an ARM server to give at all.
+
+Without Debian and kexec (tested in QEMU under AAVMF with `EFI=1 tools/run-hz.sh`, not yet
+on a server): the image is an EFI application as well, and `tools/efidisk.py` makes a disk
+of a megabyte that UEFI firmware starts it from. `HZ=<its IPv4> tools/hz.sh disk` writes
+that over the server's own disk by way of Hetzner's rescue system (its header says what to
+do before and after); from then on a reset starts the image anew, and a snapshot of the
+server is the image as an appliance. It wants 898 MiB of memory in one piece, and Secure
+Boot off (the file is not signed).
 
 Measured on a CAX21 (four cores, 2026-12-08), asked by two x86 servers in the same location
 (20 cores between them: one of 8 is the limit itself at 12,000 handshakes a second):
@@ -99,3 +109,13 @@ With TSO a megabyte is 23 frames for the card instead of 744, and what is left i
 it: AES-GCM without the CPU's AES instructions, 20 instructions a byte, about 82 MB/s a
 core. (The line is not the limit: Debian on the same server sends 9 Gbit/s on one
 connection, 15 on four.) The rates of the first table are the same with and without it.
+
+All of these were measured with software crypto (`CRYPTO=0`). What `PLAT=hz` builds now uses
+the cores' AES, PMULL and SHA2 instructions: in QEMU sealing is 4.21 instructions a byte
+instead of 20.5, and a handshake 493,000 instead of 669,000 (not yet measured on a server).
+
+On a Raspberry Pi 4 (untested on hardware): `make PLAT=rpi4 ...`, then copy `start4.elf`,
+`fixup4.dat` and `bcm2711-rpi-4-b.dtb` from
+[raspberrypi/firmware](https://github.com/raspberrypi/firmware) `boot/` and
+`build/kernel8.img` to a FAT32 SD card, with a `config.txt` of `arm_64bit=1`,
+`kernel=kernel8.img`, `enable_uart=1`.
