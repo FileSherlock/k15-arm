@@ -83,9 +83,11 @@ nicinit:
         bl gtab                          // the MAC reset, both rings laid out, both stopped
         add x4, x8, #RDMA
         add x5, x8, #TDMA
-        ldr w1, [x4, #DMA_PROD_INDEX_R]  // (the card's counts can't be set to 0: ours
-        str w1, [x4, #DMA_CONS_INDEX_R]  // start where they are)
-        ldr w1, [x5, #DMA_CONS_INDEX_T]
+        str wzr, [x4, #DMA_PROD_INDEX_R] // The card's counts: to 0 with its pointers, if it
+        ldr w1, [x4, #DMA_PROD_INDEX_R]  // lets us (Linux's way: the rings are off, DMA_CTRL
+        str w1, [x4, #DMA_CONS_INDEX_R]  // is 0); if it does not (U-Boot: "cannot init"), its
+        str wzr, [x5, #DMA_CONS_INDEX_T] // pointers have not moved either, and ours start
+        ldr w1, [x5, #DMA_CONS_INDEX_T]  // where they are. What is read back says which.
         str w1, [x5, #DMA_PROD_INDEX_T]
         rev w1, w10
         str w1, [x8, #UMAC_MAC0]

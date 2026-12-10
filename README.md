@@ -26,8 +26,8 @@ have not yet been run on a cloud server).
 bytes of code and 16 of data less than software crypto (`make PLAT=hz CRYPTO=0`:
 11,956 + 932, 12,452 + 980, 13,032 + 1,000).
 
-An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,120 + 1,048, 11,616 + 1,096,
-12,152 + 1,120) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
+An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,128 + 1,048, 11,624 + 1,096,
+12,160 + 1,120) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
 extensions, `GENET` v5 Ethernet without TSO); its driver is unit-tested against RAM-backed
 registers in `make test`, but the image has not been run on a physical Pi 4.
 

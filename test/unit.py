@@ -3475,8 +3475,8 @@ def test_genet():
     firmware every other time (its mailbox full at first, where a message would be lost;
     then empty; then with an answer to something else; our address is in the message only
     with the answer to it: `nicinit` waits each time): its message and where it says that
-    is; MAC; every one of the card's registers afterwards (GTAB's, the two counts of ours
-    set to the card's, our address, all 512 descriptors with the buffers they name, the
+    is; MAC; every one of the card's registers afterwards (GTAB's, the card's two counts
+    and ours with them at 0: the registers here take what is written, our address, all 512 descriptors with the buffers they name, the
     MAC's side of RGMII, and the speed, for each of the eight things a PHY may say was
     agreed); what it asked and told the PHY, in order (the clock delays as Linux sets them
     for "rgmii-rxid", the link's state until it is up and negotiated); x19 512 KiB on,
@@ -3801,8 +3801,10 @@ def test_genet():
         r.call("tnop", dump=(MB + 0x20, 4), want=struct.pack("<I", blk | 0xc0000008), name="nicinit: the mailbox: where the message is, and channel 8")
         def look(k=k, blk=blk, mac=mac, ext=ext, rp=rp, tc=tc, aux=aux, j=j, d=d):
             now = dict(seq1 + seq2)
-            now.update({sym("RDMA") + sym("DMA_PROD_INDEX_R"): rp, sym("RDMA") + sym("DMA_CONS_INDEX_R"): rp,
-                        sym("TDMA") + sym("DMA_CONS_INDEX_T"): tc, sym("TDMA") + sym("DMA_PROD_INDEX_T"): tc,
+            # (the card's two counts: `nicinit` writes 0 and goes by what it reads back. These registers are RAM, which
+            # takes the 0: all four are 0, with the pointers. A card that keeps its counts: pi4lab's ring-regs=sticky.)
+            now.update({sym("RDMA") + sym("DMA_PROD_INDEX_R"): 0, sym("RDMA") + sym("DMA_CONS_INDEX_R"): 0,
+                        sym("TDMA") + sym("DMA_CONS_INDEX_T"): 0, sym("TDMA") + sym("DMA_PROD_INDEX_T"): 0,
                         sym("UMAC_MAC0"): int.from_bytes(mac[:4], "big"), sym("UMAC_MAC1"): int.from_bytes(mac[4:6], "big"),
                         sym("MDIO_CMD"): 0x08390000 | aux, sym("EXT_RGMII_OOB_CTRL"): (ext | 0x70) & ~0x10020,
                         sym("UMAC_CMD"): k // 3 << 2 | 0x13})
@@ -3819,6 +3821,7 @@ def test_genet():
     poke(r, TXF, f)                      # descriptor, puts it where `nicinit` has told the card that its buffer is
     poke(r, X26, bytes(4))
     regs(r, "tx26", 0, 0, len(f), 0, 0, X26, sym("vtxgo"))
+    tc = 0                               # (where `nicinit` has left the counts: see above)
     r.call("tnop", dump=(TD + 12 * (tc & 255), 12), want=struct.pack("<III", len(f) << 16 | 0x7fc0, txb(tc, blk), 0),
            name="nicinit, then txgo: the descriptor: the frame's length, and its buffer as nicinit named it")
     r.call("tnop", dump=(txb(tc, blk), len(f)), want=f, name="nicinit, then txgo: the frame in the buffer that nicinit's descriptor names")
