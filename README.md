@@ -17,17 +17,21 @@ have not yet been run on a cloud server).
 
 | image (code + data, bytes) | `PLAT=virt`    | `virt`, `CRYPTO=1` | `PLAT=hz`      |
 |----------------------------|----------------|--------------------|----------------|
-| with its address built in  | 11,232 + 928   | 10,824 + 912       | 11,548 + 916   |
-| asking for one by DHCP     | 11,728 + 976   | 11,320 + 960       | 12,044 + 964   |
-| and with IPv6              | 12,308 + 1,004 | 11,900 + 988       | 12,624 + 984   |
+| with an address of its own | 11,304 + 1,032 | 10,896 + 1,016     | 11,620 + 1,020 |
+| asking for one by DHCP     | 11,804 + 1,084 | 11,396 + 1,068     | 12,120 + 1,064 |
+| and with IPv6              | 12,392 + 1,088 | 11,984 + 1,072     | 12,708 + 1,076 |
+
+(The data counts the descriptor and the test certificate's chain, the site apart. Reading
+what differs between images from the descriptor costs 72 to 84 bytes of code, and 6
+instructions a request; a handshake, a segment and a frame take what they took.)
 
 `PLAT=hz` includes the UEFI header and entry and turns off GICv3 LPIs left behind by kexec
 (360 bytes in all), and seals and hashes with the cores' own instructions, which is 408
 bytes of code and 16 of data less than software crypto (`make PLAT=hz CRYPTO=0`:
-11,956 + 932, 12,452 + 980, 13,032 + 1,000).
+12,028 + 1,036, 12,528 + 1,080, 13,116 + 1,092).
 
-An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,128 + 1,048, 11,624 + 1,096,
-12,160 + 1,120) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
+An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,204 + 1,156, 11,704 + 1,200,
+12,248 + 1,208) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
 extensions, `GENET` v5 Ethernet without TSO); its driver is unit-tested against RAM-backed
 registers in `make test`, but the image has not been run on a physical Pi 4.
 
@@ -39,14 +43,51 @@ Needs `aarch64-linux-gnu-` binutils, Python 3 with `cryptography`, and a checkou
 ```bash
 make                                             # -> build-virt/kernel8.img (QEMU virt, DHCP)
 make CRYPTO=1                                    # the same, with AES, PMULL and SHA2 instructions
-make IP=10.0.2.15 IP6=fd00:15::15 NAME=example.org SITE=www   # built-in IPv4 + IPv6
+make IP=10.0.2.15 IP6=fd00:15::15 NAME=example.org SITE=www   # an IPv4 address of its own + IPv6
 make PLAT=hz IP=203.0.113.7 NAME=203.0.113.7 CERT=cert-hz     # -> build-hz/, for an ARM64 server
 make PLAT=rpi4 IP=192.168.1.50 NAME=example.org  # -> build/kernel8.img for a Pi 4 (untested)
 ```
 
 Without `IP=` the image asks a DHCP server for its address, and asks to keep it when half
-its lease is over. With it the address is built in, and the image has nothing of DHCP
+its lease is over. With it the address is its own, and the image has nothing of DHCP
 (about 500 bytes less).
+
+### The system and the image
+
+An image is made in two steps, and only the first one assembles anything:
+
+1. **The system** (`make system`: `$(B)/system.bin`): the code and its constants. It is the
+   same, byte for byte, for every site, certificate, key and address, and holds no secret.
+   There is one for each variant: the platform, an address of its own or DHCP (`IP=` given
+   or not, or `FIXIP=1`), IPv6 or none (`IP6=`, or `V6=1`), and options such as `CRYPTO`.
+2. **The image** (`tools/mkimage.py`, which `make` runs): the system, and behind its last
+   byte the descriptor, the key, the certificate chain and the site. Nothing of the system
+   changes (for `PLAT=hz` one header field: the PE section's `SizeOfRawData`).
+
+The descriptor (`src/os.s`: `D_...`, and `tools/mkimage.py`) is 80 bytes of numbers the
+code reads at run time from `x27`: the addresses, where the site and its tables are, the
+answer of port 80, how long the chain is and how large a handshake buffer, and the two
+numbers the boot code needs to move the data and find the BSS (`ROLAST`, `BSSOFF`). All
+of it is read-only data in the blocks that are never executed, as the site and the key
+always were: W^X is as before. The code ends where it always did, so
+DHCP and IPv6 are still left out of a system that does not have them.
+
+```bash
+make systems     # systems/{hz,rpi4}-{dhcp,fixed}[-v6].bin and SHA256SUMS: what k15-studio ships
+python3 tools/mkimage.py SYSTEM build-hz/k15 IMAGE [-4 IPV4] [-6 IPV6]   # an image of a shipped system
+python3 tools/mkimage.py verify SYSTEM IMAGE   # IMAGE is SYSTEM byte for byte, and what follows it
+```
+
+`build-hz/k15` stands for any folder where k15's `tools/gen.py` and `tools/pack.py` wrote
+(`gen.inc`, `regs.inc`, `site.inc`, `site.bin`). `mkimage.py` refuses what the system cannot
+take: an address for a system that asks by DHCP, none for one that has its own, a chain or
+a port-80 answer that is too long, or an image too large for the memory. What port 80 says
+may be 262,143 bytes at most, one less than `pack.py` allows: the code finds how much of an
+answer is built in the low 18 bits of its end (`P80=redirect` is a few hundred bytes).
+`verify` checks the image against its system byte for byte (but the hz PE header's
+`SizeOfRawData`), and every field of the descriptor against the chain, the site and the
+variant: where things are, that the site's tables and port 80's answer lie inside it, and
+the numbers worked out from others. (What the site's files say is `pack.py`'s.)
 
 ## Run
 

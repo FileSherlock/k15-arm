@@ -4,7 +4,7 @@
 // In this file: x24 = the connection's slot; x1 = where in the request we are, x2 = where it
 // ends (the byte behind what the record says: 23, whatever the client sent); w3 = the
 // client's record number (C_ST - 1); w12 = the response picked, x10 = SITE + 4 (`site`,
-// os.s: two instructions off x27). Nothing of the request goes anywhere but into
+// os.s: where the descriptor says). Nothing of the request goes anywhere but into
 // comparisons: what is sent is the site's (`geom`).
 
 // record: one record from the client of connection x24, at x1 (x3 bytes with its header:
@@ -51,7 +51,7 @@ record: stp x3, x19, [sp, #-16]!
         b.ne .Lr405
         add x0, x27, #H_HOST - robase    // A request needs a Host line, and one without is told so
         bl pick_line                     // and closed (RFC 9112, 3.2)
-        mov w12, #A_400
+        ldrh w12, [x27, #DESC - robase + D_A_400]
         b.ne 5f
         add x11, x1, #4                  // x11 = the path, up to a space, a question mark or the end
         ldrb w8, [x1, #3]!               // (a byte 23 at the latest); w5 = its hash (FNV-1a), which
@@ -63,14 +63,12 @@ record: stp x3, x19, [sp, #-16]!
         subs w7, w8, #' ' + 1            // (above a space, and not "?": on)
         ccmp w7, #'?' - ' ' - 1, #4, hs
         b.ne 1b                          // x1 = behind the path
-        mov w12, #A_404                  // (if the site has none such)
-        site x10, 4
+        ldrh w12, [x27, #DESC - robase + D_A_404] // (if the site has none such)
+        site x10
+        add x10, x10, #4
+        ldr w16, [x27, #DESC - robase + D_PT_MASK]
 1:                                       // The site's table of paths (tools/pack.py): from the
-.if PT_MASK                              // place the hash names on, until one is empty
-        and x13, x5, #PT_MASK
-.else
-        mov x13, #0
-.endif
+        and x13, x5, x16                 // place the hash names on, until one is empty
         ldr x15, [x10, x13, lsl #3]      // (w15 = where the place's path is, 0: nowhere)
         cbz w15, 5f
         add x15, x10, w15, uxtw          // x15 = a path of the site: before it its length, and
@@ -99,21 +97,12 @@ record: stp x3, x19, [sp, #-16]!
 // small or capital; what a name's line holds is looked through as far as it goes.)
 // Keeps x1-x3, x10, x19 up; clobbers x0, x4-x9, x11, x14-x17, v0-v4 and the flags. It
 // returns to x13, which its caller sets (`record` falls into it, behind which it lies).
-// (The response table is PICK_AT behind `pt`: x10 itself, if it is in reach, as it is
-// for a site of up to 128 paths.)
-.if AT_OFF + 8 < 4096
-  pt .req x10
-  .equ PICK_AT, AT_OFF - 4
-.else
-  pt .req x14
-  .equ PICK_AT, 0
-.endif
-pick:
-.if PICK_AT == 0
-        addc x14, x10, AT_OFF-4          // x14 = the response table
-.endif
-        add x15, pt, x12, lsl #4
-        ldrb w15, [x15, #PICK_AT + 12]   // w15 = what forms there are of it
+// (x14 = the response table: SITE + the descriptor's AT_OFF.)
+pick:   ldr w14, [x27, #DESC - robase + D_AT_OFF]
+        add x14, x10, x14
+        sub x14, x14, #4                 // x14 = the response table
+        add x15, x14, x12, lsl #4
+        ldrb w15, [x15, #12]             // w15 = what forms there are of it
         tst w15, #6
         b.eq 3f
         add x0, x27, #H_AE - robase
@@ -138,16 +127,15 @@ pick:
         add x0, x27, #H_INM - robase
         bl pick_line
         b.ne 4f
-        add x7, pt, x12, lsl #4          // (the "not modified" of the form picked: the ETag in it)
-        ldr w0, [x7, #PICK_AT + 16]
-        add x0, pt, x0
-        addc x0, x0, ETAG_AT - AT_OFF + PICK_AT
+        add x7, x14, x12, lsl #4         // (the "not modified" of the form picked: the ETag in it,
+        ldr w0, [x7, #16]                // where it is from SITE, x10 - 4)
+        add x0, x10, x0
+        add x0, x0, #ETAG_AT - 4
         mov w9, #ETAG_LEN
         mov w4, #10
         bl seekn
         cinc w12, w12, eq
 4:      ret x13
-        .unreq pt
 .Lr405: sub x7, x1, #1                   // Not a request we answer. One that begins like a request
 1:      ldrb w8, [x7, #1]!               // (a method, which is any word, and a space: RFC 9110, 9.1)
         cmp w8, #':'                     // is told so. A header's line is none: its word ends with
@@ -156,7 +144,7 @@ pick:
         b.hi 1b
         ccmp x7, x1, #4, eq              // (a space, and not the first byte?)
         b.eq 6f
-        mov w12, #A_405
+        ldrh w12, [x27, #DESC - robase + D_A_405]
         // falls through
 5:      orr w19, w12, w19, lsl #15       // (C_AS: the head flag is bit 15)
         bl geom                          // x9 = the response table, w8 = TXN, w13 = TXEND,

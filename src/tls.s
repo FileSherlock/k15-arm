@@ -12,7 +12,7 @@
 .if (F_HRR - 8) | (S_D - S_ES - 32) | (S_HS - S_D - 32) | (S_TS - S_HS - 32) | (S_TH - S_TS - 32) | (R_Y - R_X - 32)
   .error "tls.s counts on F_HRR being bit 3, and on which slots are neighbours (`handshake`, `kx`)"
 .endif
-.if (TR & 0xffff) | (CHMAX + EECERT_LEN + 0x200 > 0x10000)
+.if TR & 0xffff                  // (and tools/mkimage.py: CHMAX + EECERT_LEN + 0x200 <= 0x10000)
   .error "`thash` takes the transcript's length from the low 16 bits of where it ends"
 .endif
 
@@ -196,8 +196,8 @@ hrrmsg: mov x29, x30
         and w4, w19, #0xf0               // Nothing that comes now fails: C_FL2's low four bits
         strb w4, [x24, #C_FL2]           // go (the window's shift stays)
         mov x4, x0                       // the ServerHello's end (`copy` keeps x4). Behind it:
-        add x1, x27, #EECERT - robase    // EncryptedExtensions + Certificate
-        mov x2, #EECERT_LEN
+        add x1, x27, #EECERT - robase    // EncryptedExtensions + Certificate (behind the
+        ldr w2, [x27, #DESC - robase + D_EECERT_LEN] // descriptor, which says how long)
         bl copy
         mov x22, x0
         add x1, x28, #TR                 // The transcript's hash starts over: from its

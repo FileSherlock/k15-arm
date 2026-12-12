@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""mkimage.py SYSTEM GEN IMAGE [-4 IPV4] [-6 IPV6]: an image of a system and a site.
+mkimage.py verify SYSTEM IMAGE: that IMAGE is SYSTEM and what this would put behind it.
+
+SYSTEM is a k15-arm system (make system: $(B)/system.bin; make systems: one for each
+variant), the same bytes for every site, certificate and address. GEN is where k15's
+tools/gen.py and tools/pack.py wrote (gen.inc, regs.inc, site.bin, site.inc; make: $(B)/k15).
+IMAGE is SYSTEM, and behind its last byte (DESC) the image's own part, all of it read-only
+data that start.s moves into a block that is never executed:
+
+    DESC +   0  the descriptor (DSIZE bytes, little-endian; src/os.s: D_...)
+           +80  KEY: our key d, times R mod n (gen.py's regs.inc: EDC's third 32 bytes)
+          +112  EECERT: EncryptedExtensions + Certificate as they are sent (gen.inc)
+                zeros up to a multiple of 8, then the site (site.bin: tools/pack.py)
+
+Nothing else of SYSTEM changes, but for an image that is an EFI application too (PLAT=hz):
+its PE header's SizeOfRawData, the file's length less the first page.
+
+SYSTEM's last 16 bytes (SYSID, src/os.s) say which system it is: the descriptor's version,
+the variant (an IPv4 address of its own, or DHCP; an IPv6 address, or none), pack.py's
+ETag place, where robase is, and RAMSZ. The image is made only of what they promise: an
+address for a system that wants one, and none for one that does not; a chain and a site
+that fit. This file is the reference for k15-studio's port, which makes the same bytes.
+
+The image holds the private key: it is written for its owner's eyes only (0600).
+"""
+import ipaddress
+import os
+import re
+import struct
+import sys
+
+MAGIC, DVER = b"k15a", 1
+SYSID = struct.Struct("<4sBBBBII")      # magic, version, VFLAGS, ETAG_AT, ETAG_LEN, DESC - robase, RAMSZ
+F_OURIP, F_OURIP6, F_HZ, F_VIRT, F_CRYPTO, F_TSO, F_TEST, F_DEBUG = (1 << i for i in range(8))
+
+# The descriptor, version 1 (src/os.s: D_...). Fields in order; "x": zeros.
+FIELDS = [("ROLAST", "I"), ("BSSOFF", "I"), ("OURIP", "I"), ("EECERT_LEN", "I"), ("IP6", "16s"),
+          ("SITE_OFF", "I"), ("SITE_LEN", "I"), ("PT_MASK", "I"), ("AT_OFF", "I"), ("P80_OFF", "I"),
+          ("P80_LEN", "I"), ("OBMAX_DIV_P80", "I"), ("P80_ROOM", "I"), ("A_404", "H"), ("A_405", "H"),
+          ("A_400", "H"), ("IP6S", "H"), ("HS_SHIFT", "B"), ("", "7x")]
+DESC = struct.Struct("<" + "".join(f for _, f in FIELDS))
+NAMES = [n for n, _ in FIELDS if n]
+DESC_AT = {n: struct.calcsize("<" + "".join(f for _, f in FIELDS[:i])) for i, (n, _) in enumerate(FIELDS) if n}
+D_KEY, D_EECERT = 80, 112
+assert DESC.size == D_KEY
+
+# What the system is made for (src/os.s checks that these are its own).
+OBMAX = 0x40000                         # the answer to a packet is built in so many bytes (OB). What
+                                        # port 80 says may be OBMAX - 1 bytes at most: tcp.s finds how
+                                        # much is built in the low 18 bits of its end, where OBMAX would
+                                        # be 0. (k15's pack.py takes up to OBMAX itself: the one length
+                                        # it packs that this tool refuses.)
+CHMAX = 4080                            # a ClientHello's bytes at most
+TRANSCRIPT = 0x10000                    # the handshake's transcript (TR)
+BLOCK = 0x200000                        # start.s, from BASE: the code's block, the data's blocks,
+BSS_TO_TABLES = 6 * BLOCK               # four BSS, the card's and the page tables' (x28 to x20: 12 MiB),
+MIN_TABLES = BLOCK                      # then the table space up to RAMSZ: 2 MiB of it at least
+EE = bytes.fromhex("080000020000")      # EncryptedExtensions, empty: what EECERT begins with (gen.py)
+
+
+def die(msg):
+    sys.exit("mkimage.py: " + msg)
+
+
+def sysid(system):
+    """What SYSTEM's last 16 bytes say: a dict, or exit."""
+    if len(system) < 0x1000 or len(system) % 8:
+        die("that is no k15-arm system (its length)")
+    magic, ver, flags, etag_at, etag_len, desc_ro, ramsz = SYSID.unpack_from(system, len(system) - SYSID.size)
+    if magic != MAGIC:
+        die("that is no k15-arm system (no SYSID at its end)")
+    if ver != DVER:
+        die("the system's descriptor is version %d, this tool's %d: a mkimage.py of the same commit" % (ver, DVER))
+    return dict(flags=flags, etag_at=etag_at, etag_len=etag_len, robase=len(system) - desc_ro, ramsz=ramsz)
+
+
+def variant(flags):
+    """A system's name as `make systems` gives it (and what else it was made with)."""
+    plat = "hz" if flags & F_HZ else "virt" if flags & F_VIRT else "rpi4"
+    name = "%s-%s%s" % (plat, "fixed" if flags & F_OURIP else "dhcp", "-v6" if flags & F_OURIP6 else "")
+    more = [n for n, f in (("CRYPTO", F_CRYPTO), ("TSO", F_TSO), ("TEST", F_TEST), ("DEBUG", F_DEBUG)) if flags & f]
+    return name + "".join(" " + m for m in more)
+
+
+def nasm_db(text, name):
+    """The bytes of `NAME: db 1,2,...` in what gen.py writes."""
+    m = re.search(r"^%s: db ([\d,]+)$" % name, text, re.M)
+    if not m:
+        die("no %s in what gen.py wrote" % name)
+    return bytes(map(int, m.group(1).split(",")))
+
+
+def site_inc(text):
+    """pack.py's site.inc: `%assign SITE_LEN n`, `NAME equ n`."""
+    v = {m.group(1) or m.group(3): int(m.group(2) or m.group(4))
+         for m in re.finditer(r"^(?:%assign (\w+) (\d+)|(\w+) equ (\d+))$", text, re.M)}
+    for n in ("SITE_LEN", "PT_MASK", "AT_OFF", "A_404", "A_405", "A_400", "P80_OFF", "P80_LEN", "ETAG_AT", "ETAG_LEN"):
+        if n not in v:
+            die("no %s in pack.py's site.inc" % n)
+    return v
+
+
+def ip6sum(b):
+    """16 bits that are to TCP's sum over IPv6 what the address b and 26 << 8 are (seg.s)."""
+    s = 26 << 8
+    for i in range(0, 16, 2):
+        s += int.from_bytes(b[i:i + 2], "little")
+    s = (s & 0xffff) + (s >> 16)
+    return (s & 0xffff) + (s >> 16)
+
+
+def rolast_bssoff(rolen):
+    """start.s's two numbers for the read-only data's rolen bytes from robase: the offset of
+    its last qword (it moves qwords, from the top down), and the first BSS's offset from
+    BASE (behind the code's block and the data's blocks)."""
+    return (rolen - 1) & ~7, BLOCK + -(-rolen // BLOCK) * BLOCK
+
+
+def hs_shift(chain):
+    """A handshake buffer: the power of two from 4 KiB up that holds the chain and 512 bytes
+    more behind its 16 of header (os.s: HS_FL), up to 64 KiB."""
+    s = 12
+    while chain + 512 > (1 << s) - 16:
+        s += 1
+    return s
+
+
+def pe_raw(img):
+    """Where an EFI application's (one) section says how long it is in the file: the offset of
+    its SizeOfRawData, and its PointerToRawData; None if the image has no PE header."""
+    if img[:2] != b"MZ":
+        return None
+    pe = struct.unpack_from("<I", img, 0x3c)[0]
+    if img[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", img, pe + 6)[0] != 1:
+        die("the system's PE header is not the one hzstart.s makes")
+    sec = pe + 24 + struct.unpack_from("<H", img, pe + 20)[0]
+    return sec + 16, struct.unpack_from("<I", img, sec + 20)[0]
+
+
+def make(system, gen, ip=None, ip6=None):
+    """The image: SYSTEM's bytes, and behind them what GEN's files say. Exits if they do
+    not fit the system, or the system does not take the addresses given."""
+    sid = sysid(system)
+    flags = sid["flags"]
+    if bool(flags & F_OURIP) != bool(ip):
+        die("this system (%s) %s" % (variant(flags), "has an IPv4 address of its own: give one (-4)" if flags & F_OURIP
+                                     else "asks a DHCP server for its address: no -4 (or the -fixed system)"))
+    if bool(flags & F_OURIP6) != bool(ip6):
+        die("this system (%s) %s" % (variant(flags), "answers on IPv6: give its address (-6)" if flags & F_OURIP6
+                                     else "has no IPv6: no -6 (or the -v6 system)"))
+    ourip, our6 = 0, bytes(16)
+    if ip:
+        try:
+            ourip = int.from_bytes(ipaddress.IPv4Address(ip).packed, "little")
+        except ValueError:
+            die("%s is not an IPv4 address" % ip)
+    if ip6:
+        try:
+            a = ipaddress.IPv6Address(ip6)
+        except ValueError:
+            die("%s is not an IPv6 address" % ip6)
+        if a.scope_id or a.ipv4_mapped:
+            die("%s: an IPv6 address of its own, without a zone" % ip6)
+        our6 = a.packed
+
+    read = lambda n, mode="r": open(os.path.join(gen, n), mode).read()
+    eecert = nasm_db(read("gen.inc"), "EECERT")
+    if eecert[:6] != EE or eecert[6:7] != b"\x0b" or int.from_bytes(eecert[7:10], "big") != len(eecert) - 10:
+        die("gen.py's EECERT is not EncryptedExtensions and a Certificate message")
+    edc = nasm_db(read("regs.inc"), "EDC")
+    if len(edc) != 128:
+        die("gen.py's EDC is not what this tool knows (128 bytes: the base point, our key, 2 d)")
+    key = edc[64:96]
+    s = site_inc(read("site.inc"))
+    site = read("site.bin", "rb")
+    if s["SITE_LEN"] != len(site):
+        die("site.bin is not what site.inc says (pack.py, run again)")
+    if (s["ETAG_AT"], s["ETAG_LEN"]) != (sid["etag_at"], sid["etag_len"]):
+        die("pack.py puts the ETag at %d, %d bytes; the system looks for it at %d, %d bytes: another k15"
+            % (s["ETAG_AT"], s["ETAG_LEN"], sid["etag_at"], sid["etag_len"]))
+    if s["AT_OFF"] != (s["PT_MASK"] + 1) * 8 or s["PT_MASK"] & (s["PT_MASK"] + 1):
+        die("site.inc's path table is not pack.py's")
+    if not 1 <= s["P80_LEN"] < OBMAX:
+        die("what port 80 says is %d bytes: 1 up to %d (P80=redirect, or a smaller page)" % (s["P80_LEN"], OBMAX - 1))
+
+    chain = len(eecert)
+    if chain + 5120 > TRANSCRIPT or CHMAX + chain + 0x200 > TRANSCRIPT:
+        die("the certificate chain is %d bytes: no more than %d" % (chain, min(TRANSCRIPT - 5120, TRANSCRIPT - CHMAX - 0x200)))
+
+    at = len(system)                                    # DESC
+    site_at = at + D_EECERT + chain
+    site_at += -site_at % 8
+    end = site_at + len(site)
+    rolast, bssoff = rolast_bssoff(end - sid["robase"])
+    if bssoff + BSS_TO_TABLES + MIN_TABLES > sid["ramsz"]:
+        die("the image is %d MiB: too large for the system's memory (%d MiB)" % (end >> 20, sid["ramsz"] >> 20))
+
+    d = dict(ROLAST=rolast, BSSOFF=bssoff, OURIP=ourip, EECERT_LEN=chain, IP6=our6, SITE_OFF=site_at - sid["robase"],
+             SITE_LEN=len(site), PT_MASK=s["PT_MASK"], AT_OFF=s["AT_OFF"], P80_OFF=s["P80_OFF"],
+             P80_LEN=s["P80_LEN"], OBMAX_DIV_P80=OBMAX // s["P80_LEN"], P80_ROOM=max(0, 4096 - s["P80_LEN"]),
+             A_404=s["A_404"], A_405=s["A_405"], A_400=s["A_400"], IP6S=ip6sum(our6) if ip6 else 0,
+             HS_SHIFT=hs_shift(chain))
+    img = bytearray(system)
+    img += DESC.pack(*(d[n] for n in NAMES)) + key + eecert
+    img += bytes(site_at - len(img)) + site
+    assert len(img) == end
+    pe = pe_raw(img)
+    if pe:
+        struct.pack_into("<I", img, pe[0], len(img) - pe[1])
+    img = bytes(img)
+    bad = check(sid, len(system), img)                  # (what verify would say of it: nothing)
+    if bad:
+        die("the image would not pass `verify`: " + "; ".join(bad))
+    return img
+
+
+def descriptor(img, at):
+    """The descriptor of an image whose system ends at `at` (DESC): a dict (tests, verify)."""
+    if len(img) < at + DESC.size:
+        die("the image ends before its descriptor does")
+    return dict(zip(NAMES, DESC.unpack_from(img, at)))
+
+
+def check(sid, at, img):
+    """What is wrong with the image's own part (img from `at`, DESC, on), for the system sid
+    says: a list, empty if it is what make() makes of some chain, site and addresses."""
+    if len(img) < at + D_EECERT:
+        return ["it ends before its descriptor and key do"]
+    d, bad = descriptor(img, at), []
+    flags, robase = sid["flags"], sid["robase"]
+    if any(img[at + DESC_AT["HS_SHIFT"] + 1:at + D_KEY]):
+        bad.append("the descriptor's zeros are not zeros")
+    if (d["ROLAST"], d["BSSOFF"]) != rolast_bssoff(len(img) - robase):
+        bad.append("ROLAST, BSSOFF: not where the image ends")
+    if d["BSSOFF"] + BSS_TO_TABLES + MIN_TABLES > sid["ramsz"]:
+        bad.append("too large for the system's memory (BSSOFF %#x, RAMSZ %#x)" % (d["BSSOFF"], sid["ramsz"]))
+    # the addresses: those the variant has, and no others
+    if bool(d["OURIP"]) != bool(flags & F_OURIP):
+        bad.append("OURIP: %s" % ("none, for a system that has one of its own" if flags & F_OURIP else "one, for a system that asks by DHCP"))
+    if any(d["IP6"]) != bool(flags & F_OURIP6):
+        bad.append("IP6: %s" % ("none, for a system with IPv6" if flags & F_OURIP6 else "one, for a system without IPv6"))
+    if d["IP6S"] != (ip6sum(d["IP6"]) if flags & F_OURIP6 else 0):
+        bad.append("IP6S is not the sum of IP6")
+    # the chain: as gen.py makes it, long enough for nothing to run out, and its buffer
+    chain, ee = d["EECERT_LEN"], at + D_EECERT
+    if chain + 5120 > TRANSCRIPT or CHMAX + chain + 0x200 > TRANSCRIPT or chain < 10:
+        bad.append("EECERT_LEN %d: 10 up to %d" % (chain, min(TRANSCRIPT - 5120, TRANSCRIPT - CHMAX - 0x200)))
+    elif len(img) < ee + chain or img[ee:ee + 6] != EE or img[ee + 6] != 11 \
+            or int.from_bytes(img[ee + 7:ee + 10], "big") != chain - 10:
+        bad.append("EECERT is not EncryptedExtensions and a Certificate of EECERT_LEN bytes")
+    elif d["HS_SHIFT"] != hs_shift(chain):
+        bad.append("HS_SHIFT %d, for a chain that takes %d" % (d["HS_SHIFT"], hs_shift(chain)))
+    # the site: right behind the chain, to the image's end, and its tables inside it
+    site_at = ee + chain + -(ee + chain) % 8
+    n = d["SITE_LEN"]
+    if robase + d["SITE_OFF"] != site_at or (robase + d["SITE_OFF"]) % 8 or any(img[ee + chain:site_at]):
+        bad.append("SITE_OFF: not the 8-aligned place behind the chain (zeros between)")
+    elif site_at + n != len(img):
+        bad.append("SITE_LEN: the site does not end where the image does")
+    else:
+        mask, at_off, last = d["PT_MASK"], d["AT_OFF"], max(d["A_404"], d["A_405"], d["A_400"])
+        if mask & (mask + 1) or at_off != (mask + 1) * 8 or at_off + 16 * (last + 1) > n:
+            bad.append("PT_MASK, AT_OFF, A_40x: not a path table and a response table inside the site")
+        else:
+            for a in range(last + 1):
+                off, length = struct.unpack_from("<II", img, site_at + at_off + 16 * a)
+                if off + length > n:
+                    bad.append("response %d goes beyond the site" % a)
+                    break
+        p80 = d["P80_LEN"]
+        if not 1 <= p80 < OBMAX or d["P80_OFF"] + p80 > n:
+            bad.append("P80_OFF, P80_LEN: 1 up to %d bytes inside the site" % (OBMAX - 1))
+        elif (d["OBMAX_DIV_P80"], d["P80_ROOM"]) != (OBMAX // p80, max(0, 4096 - p80)):
+            bad.append("OBMAX_DIV_P80, P80_ROOM: not what P80_LEN makes")
+    return bad
+
+
+def verify(system, img):
+    """That img is system, with nothing changed but what make() changes, and behind it what
+    make() puts there (check); the descriptor. Exits with what is wrong."""
+    sid = sysid(system)
+    if len(img) < len(system) + D_EECERT:
+        die("the image is %d bytes: not even the system (%d) and a descriptor and key" % (len(img), len(system)))
+    head = bytearray(img[:len(system)])
+    pe = pe_raw(head)
+    if pe:
+        head[pe[0]:pe[0] + 4] = system[pe[0]:pe[0] + 4]
+        if struct.unpack_from("<I", img, pe[0])[0] != len(img) - pe[1]:
+            die("the PE header's SizeOfRawData is not the image's")
+    if bytes(head) != system:
+        die("the image's first %d bytes are not the system's" % len(system))
+    bad = check(sid, len(system), img)
+    if bad:
+        die("the image is the system, but behind it: " + "; ".join(bad))
+    return sid, descriptor(img, len(system))
+
+
+def main(argv):
+    if argv[:1] == ["verify"] and len(argv) == 3:
+        system, img = (open(p, "rb").read() for p in argv[1:])
+        sid, d = verify(system, img)
+        print("%s: the system %s (%d bytes, robase at %d), then:" % (argv[2], variant(sid["flags"]), len(system), sid["robase"]))
+        for n in NAMES:
+            v = d[n]
+            print("  %-14s %s" % (n, str(ipaddress.IPv6Address(v)) if n == "IP6" else
+                                  str(ipaddress.IPv4Address(v.to_bytes(4, "little"))) if n == "OURIP" else v))
+        return
+    args, opts = [], {}
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("-4", "-6") and i + 1 < len(argv):
+            opts[argv[i]] = argv[i + 1]
+            i += 2
+        else:
+            args.append(argv[i])
+            i += 1
+    if len(args) != 3:
+        sys.exit(__doc__.split("\n\n")[0])
+    system, gen, out = args
+    img = make(open(system, "rb").read(), gen, opts.get("-4") or None, opts.get("-6") or None)
+    tmp = out + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(img)
+    os.replace(tmp, out)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

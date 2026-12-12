@@ -6,3 +6,5 @@ cert*/
 toolchain/
 __pycache__/
 CLAUDE.md
+# what `make systems` writes (no secret: the systems k15-studio ships)
+systems/

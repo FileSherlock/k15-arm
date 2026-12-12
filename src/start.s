@@ -64,13 +64,19 @@ apstart:
         mov x1, #0x33ff
         msr cptr_el2, x1                 // no trap for FP/SIMD
         and x9, x10, #-0x200000          // x9 = BASE
-        // The BSS: the first processor's is the next block behind the data (link.ld's
-        // `bssoff` from BASE: a multiple of 2 MiB below 4 GiB, so one `movz`).
+        // The BSS: the first processor's is the next block behind the data (BSSOFF from
+        // BASE), and the data's last qword is ROLAST from robase: the descriptor's first
+        // qword (tools/mkimage.py) has both. The first processor reads it in the image (x2:
+        // where the data is), another where the first has moved it (x27): the image's is
+        // zeros by then.
         add x27, x9, #0x200, lsl #12
-        movz x28, #:abs_g1:bssoff
-        add x28, x28, x9
+        adr x2, robase
+        tst x0, #1
+        csel x8, x27, x2, ne
+        ldr x3, [x8, #DESC - robase + D_ROLAST] // (w3 = ROLAST, and BSSOFF above it: a
+        add x28, x9, x3, lsr #32         // qword, as the MMU being off asks)
         add x26, x28, #SHARED
-        add x19, x28, #0x800, lsl #12
+        add x19, x28, #0x800, lsl #12    // (x28 to x20: 12 MiB, tools/mkimage.py's BSS_TO_TABLES)
         add x20, x19, #0x400, lsl #12
 .if VIRT
         tbnz x0, #0, 9f                  // another processor: all is made
@@ -88,26 +94,25 @@ apstart:
         cbnz x1, 9f
 apspin: mov x0, #1
         b apstart
-        // The first: the other three get out of the stub (the event that makes them look
-        // comes once the data has moved; the addresses are long in memory by then). GO is
-        // zeroed before they can look at it: memory is as the last life left it.
+        // The first: GO is zeroed before the others can look at it (memory is as the last
+        // life left it); they leave the stub once the data has moved (below).
 2:      str xzr, [x19, #GO]
+.endif
+        // The read-only data (x2 = where it is, w3 = its last qword's offset) goes to the
+        // block behind the code's, from the top down (it can be long: the two can overlap).
+        // Its qwords are whole ones: up to 7 bytes behind the image come along.
+1:      ldr x4, [x2, w3, uxtw]
+        str x4, [x27, w3, uxtw]
+        subs w3, w3, #8
+        b.hs 1b
+.if !VIRT
+        // The other three get out of the stub: the data, with the descriptor that says where
+        // their BSS is, is where they will read it (the `dsb`: before they can see that they
+        // may go), and the event that makes them look comes behind the addresses.
+        dsb sy
         adr x8, apspin
         stp x8, x8, [x9, #SPIN + 8]
         str x8, [x9, #SPIN + 24]
-.endif
-        // The read-only data (x2 = where it is, x3 = its last qword's offset: link.ld's
-        // `rolast`) goes to the block behind the code's, from the top down (it can be long:
-        // the two can overlap). Its qwords are whole ones: up to 7 bytes behind the image
-        // come along.
-        adr x2, robase
-        movz x3, #:abs_g1:rolast
-        movk x3, #:abs_g0_nc:rolast
-1:      ldr x4, [x2, x3]
-        str x4, [x27, x3]
-        subs x3, x3, #8
-        b.hs 1b
-.if !VIRT
         sev
 .endif
         // Zeros from the table space down to BASE: every BSS, the card's and the page tables'

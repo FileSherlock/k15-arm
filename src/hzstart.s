@@ -66,7 +66,10 @@ pe:     .ascii "PE\0\0"
         // rounded up to 2 MiB, from the section's start: beyond the image's end, nothing
         // of it would be protected. VirtualAddress: the second page.
         .long RAMSZ - 0x200000, 0x1000
-        .long imgend - _start - 0x1000, 0x1000   // SizeOfRawData, PointerToRawData
+        // SizeOfRawData: the system's here; tools/mkimage.py writes the image's (the file's
+        // length less the first page) when it puts the rest behind it. The one field of
+        // the system that an image has otherwise: never executed, nor read by anything of ours.
+        .long sysend - _start - 0x1000, 0x1000   // SizeOfRawData, PointerToRawData
         .long 0, 0, 0
         .long 0x60000020                 // code, executed, read
 .if pe - _start != 48
@@ -90,9 +93,15 @@ apstart:
         mov x1, #0x300000
         msr cpacr_el1, x1                // FPEN: no trap for FP/SIMD
         and x9, x10, #-0x200000          // x9 = BASE
+        // The BSS: behind the data, and the data's last qword: the descriptor's first qword
+        // says both (as start.s: read in the image by the first processor, where it has
+        // moved by another; in the code's block, which `efi` has cleaned, or as kexec left it).
         add x27, x9, #0x200, lsl #12
-        movz x28, #:abs_g1:bssoff
-        add x28, x28, x9                 // (the first processor's BSS)
+        adr x2, robase
+        tst x0, #1
+        csel x8, x27, x2, ne
+        ldr x3, [x8, #DESC - robase + D_ROLAST] // (w3 = ROLAST, BSSOFF above it)
+        add x28, x9, x3, lsr #32         // (the first processor's BSS)
         add x26, x28, #SHARED
         add x19, x28, #0x800, lsl #12
         add x20, x19, #0x400, lsl #12
@@ -105,12 +114,9 @@ apstart:
         b.lo 2b
         dsb sy
         // The read-only data to the block behind the code's (as start.s).
-        adr x2, robase
-        movz x3, #:abs_g1:rolast
-        movk x3, #:abs_g0_nc:rolast
-1:      ldr x4, [x2, x3]
-        str x4, [x27, x3]
-        subs x3, x3, #8
+1:      ldr x4, [x2, w3, uxtw]
+        str x4, [x27, w3, uxtw]
+        subs w3, w3, #8
         b.hs 1b
         // Zeros from the table space down to BASE, but the data and the code (as start.s; the
         // qword is written first here: where the code begins at BASE, firmware's way of

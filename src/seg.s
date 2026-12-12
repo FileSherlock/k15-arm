@@ -7,17 +7,18 @@
 // says what else it takes, gives and clobbers (os.s has what holds where it says nothing).
 
 // respond: what port 80 says to every request (tools/pack.py: the page at /, or where to
-// go instead), to x0, which moves on by P80_LEN. Clobbers x15-x17 and the flags; x1-x14
-// are kept (`tcp` counts on x1 and x2 around it).
+// go instead: the descriptor's P80_OFF, P80_LEN, never 0), to x0, which moves on by
+// P80_LEN. Clobbers x15-x17 and the flags; x1-x14 are kept (`tcp` counts on x1 and x2
+// around it).
 respond:
-.if P80_LEN
-        site x16, P80_OFF
-        li w17, P80_LEN
+        site x16
+        ldr w17, [x27, #DESC - robase + D_P80_OFF]
+        add x16, x16, x17
+        ldr w17, [x27, #DESC - robase + D_P80_LEN]
 1:      ldrb w15, [x16], #1
         strb w15, [x0], #1
         subs w17, w17, #1
         b.ne 1b
-.endif
         ret
 
 // oohold: keep the segment in hand (x2 bytes at x1, sequence number P_SEQ, FIN or not)
@@ -56,10 +57,12 @@ ooent:  ldr w16, [x28, #HKO + 12]
 // hsbuf: x19 = the handshake buffer of connection x24; cs if it has none (any more), cc if
 // that is it. Clobbers x16 and the flags; all else is kept.
 hsbuf:  ldrh w19, [x24, #C_HS]
+        ldrb w16, [x27, #DESC - robase + D_HS_SHIFT]
+        subs w19, w19, #1                // (none: lo, and x16 below is not 0, and so cs)
+        lsl x19, x19, x16
         ldr x16, [x28, #HSP]
-        cbz w19, 1f                      // (none: x16 is not 0, and so cs)
-        sub w19, w19, #1
-        add x19, x16, x19, lsl #HS_SHIFT
+        b.lo 1f
+        add x19, x16, x19
         ldr x16, [x19, #HS_OWNER]
         eor x16, x16, x24                // (0: the buffer says so itself)
 1:      cmp x16, #1
@@ -84,7 +87,9 @@ hsnew:  mov w5, #16
 1:      and w9, w8, w6                   // the next one,
         ldr w17, [x26, #NCPUA]           // (and then the next of ours: so many take frames)
         add w8, w8, w17
-        add x19, x7, x9, lsl #HS_SHIFT
+        ldrb w19, [x27, #DESC - robase + D_HS_SHIFT]
+        lsl x19, x9, x19
+        add x19, x7, x19
         add w9, w9, #1                   // as C_HS calls it
         ldr x16, [x19, #HS_OWNER]
         cbz x16, 2f
@@ -290,13 +295,8 @@ tcp_seg:
         // to the client's (which the frame in hand has in three pieces). TCP's sum covers
         // the addresses, the length, "TCP", and the segment. (x0 = the frame + 12, w7 =
         // the segment's bytes, w12 = its header's word with the flags.)
-        // IP6S: 16 bits that are to that sum what our address and 20 + 6, << 8, are.
-        .set IP6S, 26 << 8
-        .irp v, IP6A, IP6B
-          .set IP6S, IP6S + (\v & 0xffff) + (\v >> 16 & 0xffff) + (\v >> 32 & 0xffff) + (\v >> 48 & 0xffff)
-        .endr
-        .set IP6S, (IP6S & 0xffff) + (IP6S >> 16)
-        .set IP6S, (IP6S & 0xffff) + (IP6S >> 16)
+        // IP6S (the descriptor's): 16 bits that are to that sum what our address and 20 + 6,
+        // << 8, are.
 .Lseg6: add w8, w7, #20
         mov w6, #0x4006
         bl hdr6                          // (x8, x9 = our address)
@@ -306,9 +306,9 @@ tcp_seg:
         orr x4, x4, x16, lsl #32
         str x6, [x0], #2                 // (x0 = the frame + 40)
         stur x4, [x0, #6]
-        mov w16, #IP6S                   // the sum: the length and "TCP" (6), as over IPv4,
-        add x16, x16, x7, lsl #8         // and the addresses (IP6S: what is known of that when
-        adds x4, x4, x16                 // the image is made)
+        ldrh w16, [x27, #DESC - robase + D_IP6S] // the sum: the length and "TCP" (6), as over
+        add x16, x16, x7, lsl #8         // IPv4, and the addresses (IP6S: what is known of that
+        adds x4, x4, x16                 // when the image is made)
         adcs x4, x4, x6
         tbz w12, #9, 6b                  // (a SYN-ACK says what a segment may hold: over IPv6
         sub x13, x13, #8                 // that is 20 bytes less, 1440: SYNOP6, in front of

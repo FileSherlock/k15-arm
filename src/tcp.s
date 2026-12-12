@@ -75,7 +75,7 @@ tcp_sums:
 tcp:    mov x16, x30
         bl ecin
 .ifdef OURIP
-        li w17, OURIP
+        ldr w17, [x27, #DESC - robase + D_OURIP] // (our address: the descriptor's)
 .else
         ldr w17, [x26, #MYIP]            // (or the one we were given; 0: none yet)
 .endif
@@ -584,15 +584,10 @@ tcp:    mov x16, x30
         b.ne .Lh0
         eor w3, w3, #0x80                // a line's end: of an empty one, if the last has just
         tbnz w3, #7, .Lhn                // ended
-.if P80_LEN <= 4096
         ubfx x0, x23, #0, #18            // so much of an answer is there (OB is 2^18 past x28,
-        cmp x0, #4096 - P80_LEN          // which is 2 MiB-aligned; the answer is short)
-        b.hi .Lpbusy
-.else
-        add x0, x28, #OB
-        cmp x23, x0
-        b.ne .Lpbusy
-.endif
+        ldr w17, [x27, #DESC - robase + D_P80_ROOM] // which is 2 MiB-aligned, and P80_LEN is less:
+        cmp x0, x17                      // tools/mkimage.py); room for one more (P80_ROOM: 0
+        b.hi .Lpbusy                     // for a long one, which goes when there is none)
         mov x0, x23
         bl respond                       // (at x0, which moves on; keeps w3)
         mov x23, x0
@@ -606,12 +601,11 @@ tcp:    mov x16, x30
         stur w0, [x25, #P_SEQ]           // (where what is kept of the segment begins:
         bl .Lhold                        // `oohold`, with its FIN if it has one)
         bl .Lback                        // (w0 = C_NXT: the same)
-.if P80_LEN < 0x40000
-        tst x23, #0x3ffff                // If there is no answer (as `.Lhb` sees it: one, or a
-.else                                    // few short ones, is less than 2^18 bytes), and the
-        add x1, x28, #OB                 // segment began before what is kept of it (it was not
-        cmp x23, x1                      // all new to us), and its ack is the one we had: the
-.endif                                   // client lacks something
+        tst x23, #0x3ffff                // If there is no answer (as `.Lhb` sees it: what port
+                                         // 80 says is less than 2^18 bytes), and the
+                                         // segment began before what is kept of it (it was not
+                                         // all new to us), and its ack is the one we had: the
+                                         // client lacks something
         ccmp w19, w0, #4, eq
         ccmp w20, w6, #0, ne
         b.eq .Lresend
@@ -862,21 +856,15 @@ tcp:    mov x16, x30
         add x1, x1, #HS_FL               // (it goes from where it is)
         b 1f
 .Lrecs: add x0, x28, #OB                 // port 80: so many responses, the first of them
-        li w6, P80_LEN                   // possibly not from its start, at OB (x0 = the end of
-.if P80_LEN <= 4096                      // what is built)
-        add w5, w2, #P80_LEN - 1
-.else
-        add w5, w2, w6
+        ldr w6, [x27, #DESC - robase + D_P80_LEN] // possibly not from its start, at OB (x0 =
+        add w5, w2, w6                   // the end of what is built)
         sub w5, w5, #1
-.endif
         udiv w3, w5, w6
         msub w5, w3, w6, w2              // w5 = minus how much of the first one the client has:
         sub x1, x0, w5, sxtw             // x1 = where what it lacks begins
-.if P80_LEN
-        li w5, OBMAX / P80_LEN           // (as many as there is room for: OBMAX bytes at OB)
-        cmp w3, w5
+        ldr w5, [x27, #DESC - robase + D_OBMAX_DIV_P80] // (as many as there is room for:
+        cmp w3, w5                       // OBMAX bytes at OB)
         csel w3, w3, w5, lo
-.endif
         cbz w3, .Lnone
 .Lagain: bl respond                      // (to x0, which moves on; keeps x1, w3 and w4)
         subs w3, w3, #1

@@ -561,9 +561,12 @@ ecinit: mov x16, x30
         li w5, 121666
         str x5, [x21, #V_A24]
         str x5, [x21, #V_T0]             // T0 = A24 = 121666,
-        add x0, x21, #V_D                // D = our key (times R mod n), X, Y, Z = the base
-        mov x2, #128                     // point of edwards25519 (as fractions: what lies
-        bl copy                          // behind them is their Z)
+        add x0, x21, #V_X                // X, Y, Z = the base point of edwards25519 (EB, as
+        mov x2, #96                      // fractions: what lies behind it is their Z),
+        bl copy
+        add x1, x27, #DESC - robase + D_KEY // and D = our key (times R mod n): the image's,
+        ldp q0, q1, [x1]                 // behind the descriptor
+        stp q0, q1, [x21, #V_D]
         add x20, x28, #F25519
         bl inv
         add x19, x27, #X_CPOST - robase

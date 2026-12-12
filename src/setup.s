@@ -63,10 +63,10 @@ setup:
 
 // tables: the table space, from x20 up to x21 (2 MiB aligned, 2 MiB at least, not zeroed),
 // divided as k15 divides it, and zeroed: all that is in it starts as zero.
-//   HSP     n handshake buffers of 1 << HS_SHIFT bytes: n the largest power of two that
-//           the space holds 2^17 bytes for each of (so they get 1/32 of it or less, if
-//           HS_SHIFT is 12), below 2^15 (as C_HS, a word, needs: the space lies below
-//           4 GiB); HSMASK = n - 1
+//   HSP     n handshake buffers of 1 << HS_SHIFT bytes (the descriptor's): n the largest
+//           power of two that the space holds 2^17 bytes for each of (so they get 1/32 of
+//           it or less, if HS_SHIFT is 12), below 2^15 (as C_HS, a word, needs: the space
+//           lies below 4 GiB); HSMASK = n - 1
 //   OOBASE  n places of 2 KiB for early segments
 //   TMF     4 n SYNs of late, 128 bytes each; TMMASK = 4 n - 1
 //   TMT     the times they came, a dword each
@@ -92,7 +92,9 @@ tables: sub x1, x21, x20                 // x2 = 4 n: the space's top bit >> 15 
         sub w1, w2, #1
         str w1, [x28, #TMMASK]
         lsr w3, w1, #2                   // (HSMASK: n - 1)
-        add x0, x20, x2, lsl #HS_SHIFT - 2
+        ldrb w0, [x27, #DESC - robase + D_HS_SHIFT]
+        lsl x0, x2, x0
+        add x0, x20, x0, lsr #2          // (n << HS_SHIFT: x2 is 4 n)
         add x1, x0, x2, lsl #9
         stp x0, x1, [x28, #OOBASE]       // (and TMF)
         add x1, x1, x2, lsl #7

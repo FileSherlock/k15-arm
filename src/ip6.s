@@ -7,7 +7,7 @@
 // w2 = RXLEN). If it is IPv6 with TCP or ICMPv6 right behind its header (no other header
 // in between: nobody sends TCP that way, and a fragment is one of those), all of it in
 // this frame, and its checksum right, it is one of two things. A neighbour's question who
-// has our address: `nd`. Or TCP for our address (IP6: the one the image was built with),
+// has our address: `nd`. Or TCP for our address (D_IP6: the one the descriptor has),
 // which is made to look like the IPv4 frame that all of `tcp` knows, and goes on there
 // (`.Lsum6`):
 //   The 40 bytes of header go, and the segment moves down the 20 bytes by which that
@@ -104,7 +104,8 @@ hdr6:   movz w16, #0xdd86
         rev w8, w8
         stp w16, w8, [x0], #8
         strh w6, [x0], #2
-        ldp x8, x9, [x27, #IP6 - robase]
+        ldr x8, [x27, #DESC - robase + D_IP6]     // (the descriptor's: beyond the reach of
+        ldr x9, [x27, #DESC - robase + D_IP6 + 8] // `ldp` from x27)
         stp x8, x9, [x0], #16
         ret
 
@@ -112,7 +113,8 @@ hdr6:   movz w16, #0xdd86
 // for us, and that is `tcp`'s end (`ecout`: for `tcp6` and `nd`, which are inside `ecin`).
 // Clobbers x4, x5, x8, x9 and the flags, and nothing else.
 our6:   ldp x4, x5, [x1]
-        ldp x8, x9, [x27, #IP6 - robase]
+        ldr x8, [x27, #DESC - robase + D_IP6]
+        ldr x9, [x27, #DESC - robase + D_IP6 + 8]
         cmp x4, x8
         ccmp x5, x9, #0, eq
         b.ne ecout

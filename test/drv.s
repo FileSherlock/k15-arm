@@ -323,7 +323,8 @@ tseekn: mov x9, x3
 // if x3 is not 0: for a site that is at x3): x0 = the form picked. (`pick` returns to x13.)
 tpick:  str x30, [sp, #-16]!
         mov x12, x0
-        site x10, 4
+        site x10
+        add x10, x10, #4
         cbz x3, 1f
         add x10, x3, #4
 1:      adr x13, 2f

@@ -22,8 +22,8 @@
 // Then no interrupts, the MMU and the data cache off, and on to `apstart` in the state a
 // kexec enters it: x0 = SCTLR_EL1, bit 0 clear. With the cache off memory is read around
 // it, and the firmware wrote the file through it: so the code's block is cleaned before
-// (64 bytes a line, as hzstart.s has it; the data is read only when `apstart` has cleaned
-// that too).
+// (64 bytes a line, as hzstart.s has it; of the data, `apstart` reads the descriptor's
+// first qword before it cleans the rest: it lies in this block too, right behind the code).
 // As long as the firmware's page tables are on, nothing of the image is written, and
 // nothing of it executed but this routine: see above.
 efi:    adr x9, _start

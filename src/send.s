@@ -42,14 +42,15 @@ geom:   ldrb w10, [x24, #C_FLG]
         sub w11, w14, #22                // w11 = TXP: without a record's header, the byte that
         stp w14, w11, [x28, #TXM]        // says what it holds, and its tag
         ldrh w8, [x24, #C_AS]
-        site x9, AT_OFF
+        site x17                         // (x17 = SITE)
+        ldr w9, [x27, #DESC - robase + D_AT_OFF]
+        add x9, x17, x9                  // x9 = the response table
         ubfiz x14, x8, #4, #15
         add x14, x9, x14                 // its entry: where it is, its length, its head's length
         ldp w15, w16, [x14]
         tbz w8, #15, 1f
         ldr w16, [x14, #8]               // (only the head)
-1:      add x15, x9, x15
-        addc x15, x15, -AT_OFF
+1:      add x15, x17, x15
         str x15, [x28, #TXBLOB]
         add w8, w16, w11
         sub w8, w8, #1

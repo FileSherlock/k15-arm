@@ -24,34 +24,48 @@
 //     frame's base, 0, there: x25), rbp -> x20 (where it is a connection's slot: x24).
 //   Addresses: `add x, x27, #LABEL - robase` (read-only data), `add x, x28, #EQU` (BSS).
 //
-// An IPv4 address the image is built with (OURIP), or without one a DHCP server's (dhcp.s);
-// IPv6 for an image that is built with an address for it as well (OURIP6: ip6.s).
+// An IPv4 address of the image's own (OURIP: a variant whose descriptor has it), or without
+// one a DHCP server's (dhcp.s); IPv6 for a variant whose descriptor has an address for it as
+// well (OURIP6: ip6.s).
 // Up to MAXCPU processors (poll.s): what is each one's own is relative to x28, what they
 // share to x26 (and the tables, the card's queues, the rings: by atomic steps, see there).
 
 .include "plat.inc"
 
-// GEN (make): what k15's tools/gen.py and tools/pack.py found, from build/ (tools/inc.py).
-// Assembled by hand, without them: the numbers below, no certificate, no site.
-.ifdef GEN
-  .include "conf.inc"           // CHAIN_LEN
-  .include "site.inc"           // SITE_LEN, PT_MASK, AT_OFF, A_404, A_405, A_400, P80_OFF, P80_LEN, ETAG_AT, ETAG_LEN
-.endif
-.ifndef CHAIN_LEN
-  .equ CHAIN_LEN, 229
-.endif
-.ifndef SITE_LEN
-  .equ SITE_LEN,  0
-  .equ PT_MASK,   0
-  .equ AT_OFF,    0
-  .equ A_404,     2
-  .equ A_405,     3
-  .equ A_400,     4
-  .equ P80_OFF,   0
-  .equ P80_LEN,   0
-  .equ ETAG_AT,   33
-  .equ ETAG_LEN,  18
-.endif
+// The system and the image. What is assembled here is the system (make system:
+// $(B)/system.bin): the same bytes for every site, certificate and address, one for each
+// variant (PLAT, an address of its own or DHCP: OURIP, IPv6 or none: OURIP6, CRYPTO, ...).
+// tools/mkimage.py makes an image of it: behind the system's last byte (DESC, the end of
+// its read-only data) it puts the descriptor, the key, the certificate chain and the site,
+// all of them read-only data, never executed. The code reads them from x27 at run time:
+// `add x, x27, #DESC - robase + D_...` (a number where the code is assembled, as every
+// `LABEL - robase` is). The descriptor, version DVER (tools/mkimage.py has the same):
+.equ DVER,          1
+.equ D_ROLAST,      0           // dword: the image's last qword, from robase (start.s: what moves)
+.equ D_BSSOFF,      4           // dword: the first BSS, from BASE: 2 MiB + the data's blocks (start.s)
+.equ D_OURIP,       8           // dword: our IPv4 address as a frame has it, loaded little-endian (OURIP; else 0)
+.equ D_EECERT_LEN,  12          // dword: EncryptedExtensions + Certificate, as they are sent (k15's CHAIN_LEN)
+.equ D_IP6,         16          // 16B:   our IPv6 address, as it is in a packet (OURIP6; else 0)
+.equ D_SITE_OFF,    32          // dword: where the site is, from robase (tools/pack.py's site.bin: SITE)
+.equ D_SITE_LEN,    36          // dword: the site's bytes (pack.py's site.inc, as all up to A_400)
+.equ D_PT_MASK,     40          // dword: the path table's places - 1
+.equ D_AT_OFF,      44          // dword: the response table, from SITE
+.equ D_P80_OFF,     48          // dword: what port 80 says, from SITE,
+.equ D_P80_LEN,     52          // dword: and its length (1 up to OBMAX - 1)
+.equ D_OBMAX_DIV_P80, 56        // dword: OBMAX / P80_LEN (`tcp`: as many as there is room for)
+.equ D_P80_ROOM,    60          // dword: 4096 - P80_LEN, or 0 where it is longer (`tcp`: answers that wait)
+.equ D_A_404,       64          // hword: the response that says there is no such path,
+.equ D_A_405,       66          // hword: the one for a method we do not answer,
+.equ D_A_400,       68          // hword: the one for a request without a Host line
+.equ D_IP6S,        70          // hword: 16 bits that are to TCP's sum what D_IP6 and 26 << 8 are (seg.s)
+.equ D_HS_SHIFT,    72          // byte:  a handshake buffer is 1 << HS_SHIFT bytes (12 to 16: the chain
+                                //        and 512 bytes more behind HS_FL); 7 zeros behind it
+.equ D_KEY,         80          // 32B:   our key d, times R mod n (`ecinit`: the curve register D)
+.equ D_EECERT,      112         // EECERT_LEN bytes; then zeros up to 8 bytes; the site, SITE_LEN bytes
+// What else tools/mkimage.py takes as known (it checks the site and the chain against it):
+// ETAG_AT, ETAG_LEN (pack.py's, in SYSID), OBMAX, CHMAX and the transcript's 64 KiB (below).
+.equ ETAG_AT,   33              // where a 304 has its ETag, quotes and all (tools/pack.py)
+.equ ETAG_LEN,  18
 
 // --- Frame offsets (relative to x25 = FR) ---
 .equ P_ADV,   0                 // how far client's ack moved
@@ -264,18 +278,12 @@
 .equ T_TRY,     46
 
 // Handshake buffer (`hsnew`): 1 << HS_SHIFT bytes, the power of two from 4 KiB up that
-// holds the chain and 512 bytes more behind HS_FL
-.set HS_SHIFT,  12
-.rept 4
-  .if (CHAIN_LEN + 512) > ((1 << HS_SHIFT) - 16)
-    .set HS_SHIFT, HS_SHIFT + 1
-  .endif
-.endr
-.if (CHAIN_LEN + 512) > ((1 << HS_SHIFT) - 16)
-  .error "the certificate chain is too long for a handshake buffer"
-.endif
-.if (CHAIN_LEN + 5120) > 0x10000 // (the transcript: the chain, and up to 4,883 bytes of the rest)
-  .error "the certificate chain is too long for the transcript's 64 KiB"
+// holds the chain and 512 bytes more behind HS_FL. The image's: the descriptor's
+// D_HS_SHIFT, which tools/mkimage.py chooses so, up to 16; and it takes no chain of more
+// than 0x10000 - 5120 bytes (the transcript: the chain, and up to 4,883 bytes of the rest)
+// or more than 0x10000 - CHMAX - 0x200 (tls.s). What it counts on, it finds here:
+.if (CHMAX - 4080) | (VB - TR - 0x10000) | (OBMAX - 0x40000)
+  .error "tools/mkimage.py checks the chain and what port 80 says against CHMAX, TR's 64 KiB and OBMAX as they are"
 .endif
 .equ HS_OWNER,  0
 .equ HS_FLEN,   8
@@ -334,9 +342,6 @@ robase:
 SR:     .byte 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11      // AES ShiftRows, for `tbl` (`aesr`)
 .endif
 IPH:    .word 0x00450008, 0x06400040    // what every IPv4 frame of ours has (`tcp_seg`; near robase: `ldp`)
-.ifdef OURIP6
-IP6:    .quad IP6A, IP6B                // our IPv6 address (make IP6=...), as it is in a packet
-.endif
 CVH:    .quad 0xf8000303fc00000f        // tls.s: what a CertificateVerify begins with, less its lengths
 HEAD:   .ascii "\0\0\0HEAD GET "         // request.s: the methods we answer (a pair of qwords with FNV's first),
 FNV:    .word 0xb347da67, 0x01000193    // the hash of a path: where it starts, and the prime;
@@ -378,7 +383,7 @@ SYNOP6: .byte 2, 4, 1440 >> 8, 1440 & 255, 1, 3, 3, 0   // (SYNOPT over IPv6, in
 .endif
 
 SYNOPT: .byte 2, 4, 1460 >> 8, 1460 & 255, 1, 3, 3, 0
-.balign 2
+        .fill (robase - .) & 1, 1, 0    // (as .balign 2, but `. - robase` stays a number: DESC)
 MSSTAB: .hword 216, 536, 1220, 1440
 SHTAIL: .byte 0x13, 0x01, 0x00, 0x00, 0x2e, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04
         .byte 0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20
@@ -432,53 +437,49 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
         .hword 0
 .endif
 
-// The curves' part (tools/ecgen.py makes both; regs.inc holds the private key): what
-// `ecinit` reads (NLOW, EDC, REGC) and the programs `vm` runs (X_...).
-.include "regs.inc"
+// The curves' part (tools/ecgen.py, from k15's tools/ec.py: public): what `ecinit` reads
+// (NLOW, EB, REGC) and the programs `vm` runs (X_...). The key is the descriptor's (D_KEY).
 .include "ec.inc"
 
-// EncryptedExtensions and Certificate as they are sent (build/gen.inc: EECERT, EECERT_LEN =
-// CHAIN_LEN), and the site, which ends the image (build/site.bin: tools/pack.py's layout):
-.ifdef GEN
-  .include "gen.inc"
-  .balign 8
-  SITE: .incbin "site.bin"
-.else
-  EECERT: .space 16
-  .balign 8
-  SITE:
+// SYSID: the system's last 16 bytes, for tools/mkimage.py (nothing here reads them): which
+// system this is, so that it makes an image only of what it knows, and with what this
+// variant needs (an IPv4 address, or none: DHCP; an IPv6 address, or none). VFLAGS: bit 0
+// OURIP, 1 OURIP6, 2 HZ, 3 VIRT, 4 CRYPTO, 5 TSO, 6 TEST, 7 DEBUG.
+.set VFLAGS, (HZ << 2) | (VIRT << 3) | (TEST << 6)
+.ifdef OURIP
+  .set VFLAGS, VFLAGS | 1
+.endif
+.ifdef OURIP6
+  .set VFLAGS, VFLAGS | 2
+.endif
+.ifdef CRYPTO
+  .set VFLAGS, VFLAGS | 16
+.endif
+.ifdef TSO
+  .set VFLAGS, VFLAGS | 32
+.endif
+.ifdef DEBUG
+  .set VFLAGS, VFLAGS | 128
+.endif
+        .fill (robase - .) & 7, 1, 0    // (robase is 8-aligned: link.ld)
+SYSID:  .ascii "k15a"
+        .byte DVER, VFLAGS, ETAG_AT, ETAG_LEN
+        .word DESC - robase, RAMSZ      // (where robase is: the system's length less this)
+// DESC: the system ends here (link.ld: `sysend`), and the image's own part begins: the
+// descriptor (os.s above: D_...), the key, EncryptedExtensions and Certificate as they are
+// sent (EECERT), the site (SITE: D_SITE_OFF). tools/mkimage.py puts them there.
+.globl DESC
+DESC:
+.equ EECERT, DESC + D_EECERT
+.if DESC - robase + D_EECERT > 4095 || (DESC - robase) & 7
+  .error "the descriptor, its key and EECERT are to be one `add` or `ldrb` from x27, and 8-aligned"
 .endif
 
-// The site lies behind all other constants (the certificate among them, which can be long),
-// and can be megabytes itself: not even its start is one `add` from x27.
-// site r, off: r = SITE + off, for an offset known here (site.inc), by way of x17 if the
-// offset is 8 MiB or more. Two instructions: the assembler knows SITE - robase only at its
-// end, when it can no longer choose how many (up to 8 MiB of constants before the site).
-.macro site r, off=0
-  .if (\off) < (1 << 23)
-        add \r, x27, #((SITE - robase + (\off)) >> 12), lsl #12
-        add \r, \r, #((SITE - robase + (\off)) & 0xfff)
-  .else
-        add \r, x27, #((SITE - robase) >> 12), lsl #12
-        add \r, \r, #((SITE - robase) & 0xfff)
-        li w17, (\off)
-        add \r, \r, x17
-  .endif
-.endm
-// addc rd, rn, c: rd = rn + c, for a number known here (below 2^31 either way), by way of
-// x17 if it is 4096 or more.
-.macro addc rd, rn, c
-  .if (\c) >= 0 && (\c) < 4096
-        add \rd, \rn, #(\c)
-  .elseif (\c) < 0 && (\c) > -4096
-        sub \rd, \rn, #-(\c)
-  .elseif (\c) >= 0
-        li w17, (\c)
-        add \rd, \rn, x17
-  .else
-        li w17, -(\c)
-        sub \rd, \rn, x17
-  .endif
+// site r: r = SITE, the site's start (the descriptor says where it is: it lies behind the
+// certificate, which can be long, and can be megabytes itself). Two instructions.
+.macro site r
+        ldrsw \r, [x27, #DESC - robase + D_SITE_OFF]
+        add \r, x27, \r
 .endm
 
 // --- The rings (poll.s: `poll` and `rput`; here, for test/drv.s stands before poll.s) ---

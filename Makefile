@@ -8,6 +8,8 @@ export LD_LIBRARY_PATH := $(CURDIR)/$(T)/lib/x86_64-linux-gnu
 # (toolchain/usr: binutils unpacked here; otherwise the system's aarch64-linux-gnu-*)
 X    ?= $(if $(wildcard $(T)/bin),$(T)/bin/,)aarch64-linux-gnu-
 SRC  := $(wildcard src/*.s) $(wildcard src/*.inc) $(wildcard test/*.s)
+# K15: where k15 is (its tools: ec.py for the system; gen.py and pack.py for an image).
+K15  ?= ../k15
 
 # Strict ARMv8.0-A (BCM2711 Cortex-A72 has no AES, PMULL64, SHA2 or LSE).
 # TEST=1 (make test): test/drv.s stands at `_start` and runs routines one by one.
@@ -35,45 +37,73 @@ endif
 endif
 OPTS := $(strip $(OPTS) --defsym CRYPTO=1)
 endif
+# The variant: an IPv4 address of its own (OURIP), or DHCP; IPv6 (OURIP6), or none. Said by
+# IP and IP6 (below), whose values go only into the image; for a system alone (make system,
+# make systems), by FIXIP=1 and V6=1.
+FIXIP ?= $(if $(IP),1,0)
+V6    ?= $(if $(IP6),1,0)
+OPTS := $(strip $(OPTS) $(if $(filter 1,$(FIXIP)),--defsym OURIP=1) $(if $(filter 1,$(V6)),--defsym OURIP6=1))
 ASFLAGS += $(OPTS)
 
 all: $(B)/kernel8.img
 
-# (the object, its listing and the image hold the private key: for their owner's eyes only
-# from the moment they are made (umask 077), and if they were there before (chmod))
-$(B)/os.o: $(SRC) Makefile
+# ---- The system: everything but the site, the certificate, the key and the addresses ------
+# The same bytes for every site (src/os.s says how the image's own part is found: DESC). It
+# holds no secret: the curves' constants (tools/ecgen.py, from k15's tools/ec.py) are public.
+$(B)/os.o: $(SRC) Makefile $(B)/ec.inc $(B)/opts
 	@mkdir -p $(B)
-	umask 077; $(X)as $(ASFLAGS) -alms=$(B)/os.lst -o $@ src/os.s
-	@chmod go= $@ $(B)/os.lst
+	$(X)as $(ASFLAGS) -alms=$(B)/os.lst -o $@ src/os.s
 
 $(B)/os.elf: $(B)/os.o link.ld
-	umask 077; $(X)ld -nostdlib --no-warn-rwx-segments -T link.ld -Map=$(B)/os.map -o $@ $<
-	@chmod go= $@
+	$(X)ld -nostdlib --no-warn-rwx-segments -T link.ld -Map=$(B)/os.map -o $@ $<
 
-$(B)/kernel8.img: $(B)/os.elf
-	umask 077; $(X)objcopy -O binary $< $@
+$(B)/system.bin: $(B)/os.elf
+	$(X)objcopy -O binary $< $@
+
+$(B)/ec.inc: tools/ecgen.py $(K15)/tools/ec.py
+	@mkdir -p $(B)
+	python3 -B tools/ecgen.py $(K15) $(B)
+
+system: $(B)/system.bin
+
+# ---- The image: the system, and behind it the descriptor, the key, the chain, the site ---
+# (tools/mkimage.py: what k15-studio does too. The image holds the private key: its owner's.
+# What else it is made of: below, where gen.py's and pack.py's files are.)
+$(B)/kernel8.img: $(B)/system.bin tools/mkimage.py $(B)/ip $(B)/ip6
+	umask 077; python3 -B tools/mkimage.py $< $(N) $@ $(if $(IP),-4 $(IP)) $(if $(IP6),-6 $(IP6))
 	@chmod go= $@
-	@python3 tools/sizes.py $(X)nm $< $@ $(if $(V),-v,)
+	@python3 tools/sizes.py $(X)nm $(B)/os.elf $@ $(if $(V),-v,)
+
+# The systems k15-studio ships: every variant of PLAT=hz and rpi4 (an address of its own or
+# DHCP, IPv6 or none), each in systems/ as PLAT-{dhcp,fixed}[-v6].bin, with SHA256SUMS. (With
+# the defaults: CRYPTO as PLAT has it, TSO; nothing else said to make.)
+SYSTEMS := $(foreach p,hz rpi4,$(p)-dhcp $(p)-dhcp-v6 $(p)-fixed $(p)-fixed-v6)
+systems:
+	@set -e; for s in $(SYSTEMS); do \
+	  f=0; v=0; case $$s in *-fixed*) f=1;; esac; case $$s in *-v6) v=1;; esac; \
+	  $(MAKE) --no-print-directory B=build-sys/$$s PLAT=$${s%%-*} FIXIP=$$f V6=$$v IP= IP6= system; \
+	  mkdir -p systems; cp build-sys/$$s/system.bin systems/$$s.bin; done
+	@cd systems && sha256sum $(SYSTEMS:%=%.bin) > SHA256SUMS && cat SHA256SUMS && du -cb $(SYSTEMS:%=%.bin) | tail -1
 
 # ---- Generated: the certificate and the site, by k15's tools as they are -----------------
-# K15: where k15 is. Its tools/gen.py and tools/pack.py write into $(B)/k15, in NASM's
-# syntax. What os.s includes of that (GEN) tools/inc.py says to GNU as: $(B)/conf.inc,
-# gen.inc, site.inc. What it takes as it is, and what tests read, is copied to where k15
-# has it: $(B)/site.bin, site.json, page80.bin, ca.pem (what clients must trust), name.
-# ($(B)/k15 also has gen.py's ec.inc, step.inc and regs.inc: the private key, its owner's.)
+# K15 (above): where k15 is. Its tools/gen.py and tools/pack.py write into $(B)/k15, in
+# NASM's syntax; tools/mkimage.py takes from there what goes behind the system: gen.inc
+# (EECERT), regs.inc (the key: EDC), site.bin and site.inc. What tests and tools read is
+# copied to where k15 has it: $(B)/site.bin, site.json, page80.bin, ca.pem (what clients
+# must trust), name. ($(B)/k15 holds the private key: its owner's.)
 #
 # CERT: the server's identity, $(CERT)/server.key and server.pem. Made on the first build
 #   (a private CA and a leaf) for NAME (default 127.0.0.1) and the further names of
 #   SAN='a b'; or a real certificate's two files, put there.
-# IP: the address the image answers on, built in: then it asks nobody, and has nothing of
-#   DHCP. Without one (the default) it asks a DHCP server for its address (src/dhcp.s).
-# IP6: an IPv6 address it answers on as well (default: none, and no IPv6 in the image).
+# IP: the address the image answers on, its own: then it asks nobody, and its system has
+#   nothing of DHCP. Without one (the default) it asks a DHCP server for its address
+#   (src/dhcp.s).
+# IP6: an IPv6 address it answers on as well (nobody is asked for it: a host says which one
+#   a machine has). Default: none, and its system has no IPv6.
 # SITE: the folder that is served. P80=redirect: port 80 sends everybody to https://NAME/
 #   (default: it serves the page at /). HSTS=seconds, CACHE=seconds, HEADERS='Name: value':
 #   headers for every file. COMPRESS=0: no file is also packed compressed.
-K15  ?= ../k15
 CERT ?= cert
-IP   ?=
 SITE ?= www
 P80  ?= page
 HSTS ?=
@@ -90,23 +120,12 @@ endif
 # (they reach the tools by way of the environment, as they are: no shell reads them)
 export CERT NAME SAN P80 HSTS CACHE HEADERS COMPRESS
 
-# OURIP: the address as a number, as it is in a packet when loaded little-endian
-OURIP := $(if $(IP),$(or $(shell python3 -c 'import ipaddress; print("0x" + ipaddress.IPv4Address("$(IP)").packed[::-1].hex())' 2>/dev/null),$(error IP=$(IP) is not an IPv4 address)),)
-ASFLAGS += --defsym GEN=1 $(OURIP:%=--defsym OURIP=%)
-# IP6: an IPv6 address for the image as well (nobody is asked for it: a host says which one
-# a machine has). Without it the image has no IPv6 in it. OURIP6: its two halves as they
-# are in a packet when loaded little-endian (IP6A, IP6B).
-IP6  ?=
-OURIP6 := $(if $(IP6),$(or $(shell python3 -c 'import ipaddress; b = ipaddress.IPv6Address("$(IP6)").packed; print("--defsym OURIP6=1 --defsym IP6A=0x%016x --defsym IP6B=0x%016x" % (int.from_bytes(b[:8], "little"), int.from_bytes(b[8:], "little")))' 2>/dev/null),$(error IP6=$(IP6) is not an IPv6 address)),)
-ASFLAGS += $(OURIP6)
-
 N    := $(B)/k15
 GEN  := $(addprefix $(N)/,conf.inc gen.inc ec.inc step.inc regs.inc ca.pem name)
 PACK := $(addprefix $(N)/,site.inc site.bin site.json page80.bin)
-INCS := $(addprefix $(B)/,conf.inc gen.inc site.inc)
 ASIS := $(addprefix $(B)/,site.bin site.json page80.bin ca.pem name)
 ID   := $(CERT)/server.key $(CERT)/server.pem
-$(B)/os.o: $(INCS) $(ASIS) $(B)/ip $(B)/ip6 $(B)/opts
+$(B)/kernel8.img: $(N)/gen.inc $(N)/regs.inc $(N)/site.inc $(N)/site.bin $(ASIS)
 
 # $(B)/ip, ip6, opts, names.conf, site.conf change when the addresses, the options, the names, or
 # the site's settings and files (names, sizes, times) do
@@ -132,19 +151,11 @@ FORCE:
 $(ID) &: ;
 $(GEN) &: $(K15)/tools/gen.py $(K15)/tools/ec.py $(ID) $(B)/names.conf
 	@mkdir -p $(N)
-	python3 -B $(K15)/tools/gen.py $(N)
+	umask 077; python3 -B $(K15)/tools/gen.py $(N)
 $(PACK) &: $(K15)/tools/pack.py $(B)/site.conf $(GEN)
 	python3 -B $(K15)/tools/pack.py $(SITE) $(N)
-$(INCS): $(B)/%: $(N)/% tools/inc.py
-	@python3 tools/inc.py $< $@
 $(ASIS): $(B)/%: $(N)/%
 	@cp $< $@
-# The curves' read-only data (src/curves.s): tools/ecgen.py writes $(B)/ec.inc (the curve
-# machine's programs, from k15's tools/ec.py) and $(B)/regs.inc (curve constants and the
-# PRIVATE KEY, from what gen.py wrote).
-$(B)/ec.inc $(B)/regs.inc &: tools/ecgen.py $(K15)/tools/ec.py $(N)/regs.inc
-	@umask 077; python3 -B tools/ecgen.py $(K15) $(B) $(N)/regs.inc
-$(B)/os.o: $(B)/ec.inc $(B)/regs.inc
 # ---- end of the generated files ----------------------------------------------------------
 
 sizes: $(B)/kernel8.img
@@ -197,6 +208,6 @@ bench:
 	python3 -B test/bench.py build-testc
 
 clean:
-	rm -rf build*
+	rm -rf build* systems
 
-.PHONY: all sizes dis test bench clean FORCE
+.PHONY: all system systems sizes dis test bench clean FORCE

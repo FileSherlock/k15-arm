@@ -11,6 +11,16 @@ nm = subprocess.run([os.environ.get("X", (TC + "/bin/" if os.path.isdir(TC + "/b
                      build + "/os.elf"], capture_output=True, text=True, check=True,
                     env=dict(os.environ, LD_LIBRARY_PATH=os.path.abspath(TC + "/lib/x86_64-linux-gnu"))).stdout
 SYM = {p[2]: (int(p[0], 16), p[1]) for p in (l.split() for l in nm.splitlines()) if len(p) == 3}
+# What the image has behind its system (tools/mkimage.py: the descriptor, the key, EECERT,
+# the site), as names too: where SITE and EECERT are, and the numbers the code reads there.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+import mkimage
+DESC = mkimage.descriptor(open(build + "/kernel8.img", "rb").read(), SYM["DESC"][0] - SYM["_start"][0])
+SYM["SITE"] = (SYM["robase"][0] + DESC["SITE_OFF"], "r")
+SYM["EECERT"] = (SYM["DESC"][0] + mkimage.D_EECERT, "r")
+SYM["IP6"] = (SYM["DESC"][0] + mkimage.DESC_AT["IP6"], "r")
+SYM.update((n, (DESC[n], "a")) for n in ("EECERT_LEN", "SITE_LEN", "PT_MASK", "AT_OFF", "A_404", "A_405", "A_400",
+                                         "P80_OFF", "P80_LEN", "HS_SHIFT"))
 
 def sym(n):
     """Where a routine is as loaded, or what an equate says."""
@@ -147,11 +157,11 @@ def test_setup():
     as the tables; `secrets`: what every key schedule starts with, against hashlib."""
     HS, TSH, BUCKET, PSLOT, TSLOT = (sym(n) for n in ("HS_SHIFT", "TSHARE", "BUCKET", "PSLOT", "TSLOT"))
     CAP = SYM["CAP"][0] // BUCKET if "CAP" in SYM else 1 << 64   # (make CAP=n: buckets at most)
-    c, hs = sym("CHAIN_LEN"), 12                                 # HS_SHIFT, as os.asm finds it
-    for _ in range(4):
+    c, hs = sym("EECERT_LEN"), 12                                # HS_SHIFT, as os.asm finds it (the descriptor's:
+    for _ in range(4):                                           # tools/mkimage.py chose it)
         if c + 512 > (1 << hs) - 16: hs += 1
     assert hs == HS and c + 512 <= (1 << hs) - 16, "HS_SHIFT"
-    def layout(lo, hi):
+    def layout(lo, hi, HS):
         """start.asm's arithmetic (each processor's queue and ring: ours has the queue first)."""
         n = 1 << min(15, ((hi - lo) >> 17).bit_length() - 1)     # bsr, 15 at most
         v = {"HSP": lo, "HSMASK": n - 1, "TMMASK": 4 * n - 1}
@@ -174,17 +184,21 @@ def test_setup():
     r, MiB, PAT, cases = Run(), 1 << 20, 0x5a5a5a5aa5a5a5a5, []
     part = lambda run, label, **kw: run.call("tpart", 0, 0, 0, 0, 0, 0, 0, sym(label), **kw)
     frq = r.call("tfrq")
-    for label, lo, size in (("setup", 0x44000000, 2), ("tables", 0x44000000, 64), ("tables", 0x44000000, 256),
-                            ("tables", 0x45e00000, 98), ("tables", 0x44200000, 126), ("tables", 0x44000000, 130),
-                            ("tables", 0x5f000000, 14)):
+    hsat = sym("DESC") + mkimage.DESC_AT["HS_SHIFT"]             # (the descriptor's, which a longer chain makes larger)
+    for hs, label, lo, size in ((HS, "setup", 0x44000000, 2), (HS, "tables", 0x44000000, 64), (HS, "tables", 0x44000000, 256),
+                                (HS, "tables", 0x45e00000, 98), (HS, "tables", 0x44200000, 126), (HS, "tables", 0x44000000, 130),
+                                (HS, "tables", 0x5f000000, 14), (13, "tables", 0x44000000, 64), (16, "tables", 0x45e00000, 98),
+                                (16, "tables", 0x5f000000, 14)):
         hi = lo + size * MiB
         r.call("tfill", lo - 4096, hi + 4096, PAT)               # (the space is not zero before, and for
         if label == "tables": r.call("tfill", BSS, BSS + 0xe0, PAT)  # `tables` alone the variables are not either)
+        poke(r, hsat, bytes([hs]))
         calls = [r.call("tdiff", lo, hi, 0),                     # so many qwords are not zero before,
                  part(r, label, s={19: 0x43e00000, 20: lo, 21: hi}, dump=(BSS, 0xe0)),
                  r.call("tdiff", lo, hi, 0),                     # none after,
                  r.call("tdiff", lo - 4096, lo, PAT), r.call("tdiff", hi, hi + 4096, PAT)]  # the rest as it was
-        cases.append((label, lo, hi, calls))
+        poke(r, hsat, bytes([HS]))
+        cases.append((hs, label, lo, hi, calls))
     bad = r.run()
     zero, eh = bytes(32), hashlib.sha256(b"").digest()           # RFC 8446, 7.1 (the values: RFC 8448)
     es = HM.new(zero, zero, "sha256").digest()
@@ -204,8 +218,8 @@ def test_setup():
         bad += 1
         print("FAIL setup: " + what)
     PB, TB = BUCKET * PSLOT, BUCKET * TSLOT
-    for label, lo, hi, (full, i, none, below, above) in cases:
-        t, v, got = "%s %#x..%#x: " % (label, lo, hi), layout(lo, hi), r.res[i][2]
+    for hs, label, lo, hi, (full, i, none, below, above) in cases:
+        t, v, got = "%s %#x..%#x, HS_SHIFT %d: " % (label, lo, hi, hs), layout(lo, hi, hs), r.res[i][2]
         img = bytearray(struct.pack("<Q", PAT if label == "tables" else 0) * (0xe0 // 8))
         v["CNTDIV"] = r.res[frq][0] >> 11
         g = lambda name: struct.unpack_from(fmt(name), got, at(name))[0]
@@ -215,7 +229,7 @@ def test_setup():
         if label == "tables" and got != img: fail(t + "another variable changed")  # `tables` writes no more)
         n = g("HSMASK") + 1                                      # the parts, one behind the other, in the space:
         edges = [g(x) for x in ("HSP", "OOBASE", "TMF", "TMT", "TQB", "TT", "PT")] + [g("PT") + g("PT+8") * PB]
-        sizes = [n << HS, n << 11, 4 * n * 128, 4 * n * 4, sym("MAXCPU") * g("RSTEP"), g("TT+8") * TB]
+        sizes = [n << hs, n << 11, 4 * n * 128, 4 * n * 4, sym("MAXCPU") * g("RSTEP"), g("TT+8") * TB]
         ok = n & (n - 1) == 0 and n <= 1 << 15 and n << 17 <= hi - lo and (n == 1 << 15 or n << 18 > hi - lo)
         ok = ok and g("TMMASK") == 4 * n - 1 and edges[0] == lo and edges[-1] <= hi
         ok = ok and [b - a for a, b in zip(edges, edges[1:])][:6] == sizes
@@ -1348,58 +1362,64 @@ def test_seg():
         checks.append(lambda t=t, e=e, je=je, i=i, j=j, at=at, own=own: (
             reg(r, je)[3] == at and bool(r.res[e][1] & Z_) == own and [reg(r, je)[x] for x in (0, 1, 2)] == [0xaaaa, 0xbbbb, 0xcccc]
             and reg(r, j)[4] == 0xbbbb and kept(r, j) and kept(r, je) or fail("oohold %d" % t)))
-    # hsbuf, hsnew: four handshake buffers and the slots that own them (seg.asm, for one processor)
-    HS, C_HS = sym("HS_SHIFT"), sym("C_HS")
-    hs, sl, nxt = r.data(rnd(4 << HS)), r.data(bytes(8 * 128)), 0xfffffffe
-    poke(r, bss("HSP"), struct.pack("<Q", hs))
-    poke(r, bss("HSNEXT"), struct.pack("<I", nxt))
-    owner, c_hs, c_ip = [0] * 4, [0] * 8, [0] * 8
-    for k in range(4): poke(r, hs + (k << HS), bytes(8))
-    can = [0xa0a0, 0xa1a1, 0xa2a2, 0xa3a3, 0xa4a4]
-    def slot_is(k, ip=None, hsn=None):
-        if ip is not None:
-            c_ip[k] = ip
-            poke(r, sl + 128 * k, struct.pack("<I", ip))
-        if hsn is not None:
-            c_hs[k] = hsn
-            poke(r, sl + 128 * k + C_HS, struct.pack("<H", hsn))
-    def hsbuf(k, t):
-        i, j = regs(r, "hsbuf", *can, s={24: sl + 128 * k})
-        has = c_hs[k] and owner[c_hs[k] - 1] == sl + 128 * k
-        checks.append(lambda i=i, j=j, has=has, at=hs + (c_hs[k] - 1 << HS), s={19: 0}: (
-            bool(r.res[i][1] & C_) != bool(has) and (not has or reg(r, j)[19] == at) and [reg(r, j)[x] for x in range(5)] == can
-            and all(reg(r, j)[x] == KEEP[x] for x in (20, 21, 22)) or fail("hsbuf " + t)))
-    def hsnew(k, t):
-        nonlocal nxt
-        i, j = regs(r, "hsnew", *can, s={24: sl + 128 * k})
-        for _ in range(16):
-            b, nxt = nxt & 3, u32(nxt + 1)
-            o = (owner[b] - sl) // 128 if owner[b] else None
-            if o is None or c_hs[o] != b + 1 or c_ip[o] == 0: break
-        owner[b], c_hs[k] = sl + 128 * k, b + 1
-        g = r.call("tnop", dump=(hs + (b << HS), 16), want=struct.pack("<QQ", owner[b], 0), name="hsnew %s: the buffer" % t)
-        r.call("tnop", dump=(sl + 128 * k + C_HS, 2), want=struct.pack("<H", b + 1), name="hsnew %s: C_HS" % t)
-        r.call("tnop", dump=(bss("HSNEXT"), 4), want=struct.pack("<I", nxt), name="hsnew %s: HSNEXT" % t)
-        checks.append(lambda i=i, j=j, at=hs + (b << HS): (
-            reg(r, j)[19] == at and [reg(r, j)[x] for x in range(5)] == can
-            and all(reg(r, j)[x] == KEEP[x] for x in (20, 21, 22)) or fail("hsnew " + t)))
-    for k in range(8): slot_is(k, ip=0x0a000001 + k)
-    hsbuf(0, "of a slot without")
-    for k in range(4):
-        hsnew(k, "free %d" % k)
-        hsbuf(k, "of its owner %d" % k)
-        poke(r, hs + (k << HS) + 8, rnd(8))                     # (a flight's length, and junk)
-    hsnew(4, "all in use: the 16th")
-    hsbuf(4, "of the one who took it")
-    for k in range(4): hsbuf(k, "after another took one %d" % k)
-    slot_is(1, hsn=0)                                           # (slot 1 let go of its buffer)
-    slot_is(2, ip=0)                                            # (slot 2 is free)
-    hsnew(5, "one let go")
-    hsnew(6, "one whose owner is free")
-    hsnew(7, "in use again: the 16th")
-    slot_is(3, hsn=c_hs[0])                                     # (names another's buffer: its own is free)
-    hsnew(1, "one whose owner names another")
-    for k in range(8): hsbuf(k, "at the end %d" % k)
+    # hsbuf, hsnew: four handshake buffers and the slots that own them (seg.asm, for one processor);
+    # with the image's HS_SHIFT, and with 64 KiB (the descriptor's, set as a long chain sets it)
+    C_HS, hsat = sym("C_HS"), sym("DESC") + mkimage.DESC_AT["HS_SHIFT"]
+    for HS in (sym("HS_SHIFT"), 16):
+      poke(r, hsat, bytes([HS]))
+      hs, sl, nxt = r.data(rnd(4 << HS)), r.data(bytes(8 * 128)), 0xfffffffe
+      poke(r, bss("HSP"), struct.pack("<Q", hs))
+      poke(r, bss("HSNEXT"), struct.pack("<I", nxt))
+      owner, c_hs, c_ip = [0] * 4, [0] * 8, [0] * 8
+      for k in range(4): poke(r, hs + (k << HS), bytes(8))
+      can = [0xa0a0, 0xa1a1, 0xa2a2, 0xa3a3, 0xa4a4]
+      def slot_is(k, ip=None, hsn=None):
+          if ip is not None:
+              c_ip[k] = ip
+              poke(r, sl + 128 * k, struct.pack("<I", ip))
+          if hsn is not None:
+              c_hs[k] = hsn
+              poke(r, sl + 128 * k + C_HS, struct.pack("<H", hsn))
+      def hsbuf(k, t):
+          t = "%s (HS_SHIFT %d)" % (t, HS)
+          i, j = regs(r, "hsbuf", *can, s={24: sl + 128 * k})
+          has = c_hs[k] and owner[c_hs[k] - 1] == sl + 128 * k
+          checks.append(lambda i=i, j=j, has=has, at=hs + (c_hs[k] - 1 << HS), t=t: (
+              bool(r.res[i][1] & C_) != bool(has) and (not has or reg(r, j)[19] == at) and [reg(r, j)[x] for x in range(5)] == can
+              and all(reg(r, j)[x] == KEEP[x] for x in (20, 21, 22)) or fail("hsbuf " + t)))
+      def hsnew(k, t):
+          nonlocal nxt
+          t = "%s (HS_SHIFT %d)" % (t, HS)
+          i, j = regs(r, "hsnew", *can, s={24: sl + 128 * k})
+          for _ in range(16):
+              b, nxt = nxt & 3, u32(nxt + 1)
+              o = (owner[b] - sl) // 128 if owner[b] else None
+              if o is None or c_hs[o] != b + 1 or c_ip[o] == 0: break
+          owner[b], c_hs[k] = sl + 128 * k, b + 1
+          g = r.call("tnop", dump=(hs + (b << HS), 16), want=struct.pack("<QQ", owner[b], 0), name="hsnew %s: the buffer" % t)
+          r.call("tnop", dump=(sl + 128 * k + C_HS, 2), want=struct.pack("<H", b + 1), name="hsnew %s: C_HS" % t)
+          r.call("tnop", dump=(bss("HSNEXT"), 4), want=struct.pack("<I", nxt), name="hsnew %s: HSNEXT" % t)
+          checks.append(lambda i=i, j=j, at=hs + (b << HS), t=t: (
+              reg(r, j)[19] == at and [reg(r, j)[x] for x in range(5)] == can
+              and all(reg(r, j)[x] == KEEP[x] for x in (20, 21, 22)) or fail("hsnew " + t)))
+      for k in range(8): slot_is(k, ip=0x0a000001 + k)
+      hsbuf(0, "of a slot without")
+      for k in range(4):
+          hsnew(k, "free %d" % k)
+          hsbuf(k, "of its owner %d" % k)
+          poke(r, hs + (k << HS) + 8, rnd(8))                     # (a flight's length, and junk)
+      hsnew(4, "all in use: the 16th")
+      hsbuf(4, "of the one who took it")
+      for k in range(4): hsbuf(k, "after another took one %d" % k)
+      slot_is(1, hsn=0)                                           # (slot 1 let go of its buffer)
+      slot_is(2, ip=0)                                            # (slot 2 is free)
+      hsnew(5, "one let go")
+      hsnew(6, "one whose owner is free")
+      hsnew(7, "in use again: the 16th")
+      slot_is(3, hsn=c_hs[0])                                     # (names another's buffer: its own is free)
+      hsnew(1, "one whose owner names another")
+      for k in range(8): hsbuf(k, "at the end %d" % k)
+    poke(r, hsat, bytes([sym("HS_SHIFT")]))
     bad += r.run()
     for c in checks: c()
     return bad

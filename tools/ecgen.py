@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""ecgen.py K15 OUT [REGS]: the curve part of the image's read-only data, for GNU as.
+"""ecgen.py K15 OUT: the curve part of the system's read-only data, for GNU as.
 
-  OUT/ec.inc    the curve machine's programs and its registers' numbers
-  OUT/regs.inc  what `ecinit` reads: curve constants and the PRIVATE KEY (a secret, as
-                OUT/k15/ is: build*/ and cert*/ are not in git)
+  OUT/ec.inc    what `ecinit` reads (NLOW, EB, REGC: curve constants) and, behind it, the
+                curve machine's programs and its registers' numbers
 
-The formulas are k15's (K15/tools/ec.py, which also has the bounds and a model of the
-arithmetic); the constants and the key come from K15/tools/gen.py, run into OUT/k15/ (it
-makes a test certificate and key in $CERT, default cert/, on first use). Where a build has
-run it already, REGS is the regs.inc it wrote (NASM's syntax), and it is not run again.
+All of it is public: the formulas and the constants are k15's (K15/tools/ec.py, which also
+has the bounds and a model of the arithmetic). The private key is not in the system: it
+is the 32 bytes behind the descriptor (tools/mkimage.py, from what K15/tools/gen.py made).
 
 What is this port's own (src/curves.s reads it):
   - a program is run where it is, 2 bytes an operation: a << 4 | b, then op << 4 | dst;
@@ -23,7 +21,6 @@ What is this port's own (src/curves.s reads it):
 """
 import os
 import re
-import subprocess
 import sys
 
 k15, out = sys.argv[1:3]
@@ -34,7 +31,8 @@ import ec  # noqa: E402
 # E0-E2: where a table entry lands (the base of the registers). X Y | Z T: the two halves
 # `xdh` swaps, 64 bytes each, at a multiple of 64; X Y Z T is also what `stock` keeps of a
 # nonce (T = k). T1-T3: a table entry as boot makes it (then 32 bytes that do not count),
-# and what `sign` takes of a nonce. D X Y Z: read as one from regs.inc. C: 2 d of edwards25519 (made at boot: CPOST,
+# and what `sign` takes of a nonce. D: the key (the descriptor's KEY); X Y Z: read as one
+# from EB. C: 2 d of edwards25519 (made at boot: CPOST,
 # for boot alone), then the hash `sign` signs or the client's u (`xdh`).
 REGS = "E0 E1 E2 ZERO C D X Y Z T T0 T1 T2 T3 ONE A24".split()
 REG = {n: i for i, n in enumerate(REGS)}
@@ -208,47 +206,35 @@ for name, code, end in LAYOUT:
 order = [name for name, _, _ in LAYOUT]
 assert all(order.index(b) == order.index(a) + 1 for a, b in BEHIND), at
 
-# The constants and the key: k15's gen.py makes them (and the certificate, if there is none).
-if len(sys.argv) > 3:
-    made = sys.argv[3]
-else:
-    made = out + "/k15/regs.inc"
-    os.makedirs(out + "/k15", exist_ok=True)
-    env = dict(os.environ, CERT=os.environ.get("CERT") or "cert")
-    subprocess.run([sys.executable, "-B", os.path.join(k15, "tools", "gen.py"), out + "/k15"], check=True, env=env)
-db = dict(re.findall(r"^(\w+): db ([\d,]+)$", open(made).read(), re.M))
-db = {n: bytes(map(int, v.split(","))) for n, v in db.items()}
-assert [len(db[n]) for n in ("REGC", "NLOW", "EDC")] == [64, 24, 128]
+# The constants, as k15's gen.py writes them into its regs.inc (less the key, which is the
+# image's: tools/mkimage.py puts it behind the descriptor).
 num = lambda b: int.from_bytes(b, "little")
-le = lambda v: v.to_bytes(32, "little")
+le = lambda v, n=32: v.to_bytes(n, "little")
 # In the order `ecinit` reads them. NLOW: what it can't compute of n (its low half, -1/n mod
-# 2^64). EDC: our key d, times R mod n, and the base point of edwards25519 (registers D, X,
-# Y). REGC: G of P-256, times R (X, Y).
+# 2^64). EB: the base point of edwards25519 (registers X, Y; D, the key, comes before them
+# from the descriptor). REGC: G of P-256, times R (X, Y).
 # Either point is copied with the 32 bytes that lie behind it as its Z, whatever they are:
 # so it is written as the fractions it is with that Z. Behind G that is the programs' first
-# bytes (ec.inc follows regs.inc), behind the base point of edwards25519 the X of G.
+# bytes (they follow REGC), behind the base point of edwards25519 the X of G.
+db = {"NLOW": le(ec.N256 % (1 << 128), 16) + le(ec.FN256.minv, 8)}
 z = num(image[:32])                                 # (in Montgomery's form, as all of P-256 is: z / R)
 assert z % ec.P256
 z = z * pow(ec.R, -1, ec.P256)
-gx, gy = (num(db["REGC"][i:i + 32]) for i in (0, 32))
+gx, gy = ec.GX256 * ec.R % ec.P256, ec.GY256 * ec.R % ec.P256
 db["REGC"] = le(gx * z ** 2 % ec.P256) + le(gy * z ** 3 % ec.P256)
 z = num(db["REGC"][:32])
 assert z % ec.P25519
-bx, by = (num(db["EDC"][i:i + 32]) for i in (0, 32))
-db["EDC"] = db["EDC"][64:96] + le(bx * z % ec.P25519) + le(by * z % ec.P25519)
+db["EB"] = le(ec.BX25519 * z % ec.P25519) + le(ec.BY25519 * z % ec.P25519)
 
-# regs.inc first: ec.inc is what make looks at, and is there only when both are.
 os.makedirs(out, exist_ok=True)
-fd = os.open(out + "/regs.inc", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-os.fchmod(fd, 0o600)
-with os.fdopen(fd, "w") as f:
-    f.write("// generated by tools/ecgen.py (k15's tools/gen.py): SECRET (holds the private key)\n")
-    for n in ("NLOW", "EDC", "REGC"):
-        f.write("%s: .byte %s\n" % (n, ",".join(map(str, db[n]))))
 with open(out + "/ec.inc", "w") as f:
-    f.write("// generated by tools/ecgen.py from k15's tools/ec.py: the curve machine's programs (%d bytes)\n" % len(image))
+    f.write("// generated by tools/ecgen.py from k15's tools/ec.py: curve constants, and the curve machine's\n"
+            "// programs (%d bytes). Public: the key is the descriptor's (tools/mkimage.py)\n" % len(image))
     f.write("".join(".equ V_%s, %d\n" % (n, 32 * i) for i, n in enumerate(REGS)))
     f.write(".if (R_X - REGS - V_X) | (R_Y - REGS - V_Y) | (KD - REGS - V_T - 7 * 32) | (KOFFV - REGS - V_T - 10 * 32)"
-            " | (((REGS + V_X) & 127) - 64)\n  .error \"os.s and tools/ecgen.py differ\"\n.endif\n")
+            " | (((REGS + V_X) & 127) - 64) | (V_X - V_D - 32)\n  .error \"os.s and tools/ecgen.py differ\"\n.endif\n")
+    for n in ("NLOW", "EB", "REGC"):
+        f.write("%s: .byte %s\n" % (n, ",".join(map(str, db[n]))))
     f.write("\n".join(lines) + "\n")
-    f.write(".if X_%s - REGC - 64\n  .error \"ec.inc is to lie behind regs.inc\"\n.endif\n" % order[0])
+    f.write(".if (EB - NLOW - 24) | (REGC - EB - 64) | (X_%s - REGC - 64)\n"
+            "  .error \"ecinit reads NLOW, EB, REGC in a row, and the programs lie behind them\"\n.endif\n" % order[0])
