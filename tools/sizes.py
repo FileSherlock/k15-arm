@@ -1,7 +1,7 @@
 """sizes.py NM ELF IMG: the image's size (the site apart), and (with -v) each routine's bytes.
-ELF is the system's (os.elf); the image's own part is found by its descriptor (tools/mkimage.py)."""
+ELF is the system's (os.elf); the image's own part is found by its descriptor (k15's tools/mkimage.py)."""
 import subprocess, sys, os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.environ.get("K15", "../k15"), "tools"))
 import mkimage
 nm, elf, img = sys.argv[1:4]
 syms = {}

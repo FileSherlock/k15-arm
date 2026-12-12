@@ -12,7 +12,7 @@
 .if (F_HRR - 8) | (S_D - S_ES - 32) | (S_HS - S_D - 32) | (S_TS - S_HS - 32) | (S_TH - S_TS - 32) | (R_Y - R_X - 32)
   .error "tls.s counts on F_HRR being bit 3, and on which slots are neighbours (`handshake`, `kx`)"
 .endif
-.if TR & 0xffff                  // (and tools/mkimage.py: CHMAX + EECERT_LEN + 0x200 <= 0x10000)
+.if TR & 0xffff                  // (and k15's tools/mkimage.py: CHMAX + EECERT_LEN + 0x200 <= 0x10000)
   .error "`thash` takes the transcript's length from the low 16 bits of where it ends"
 .endif
 

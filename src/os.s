@@ -35,7 +35,7 @@
 // TESTOPTS: 1 if this is a system for tests: TEST=1, or any of the options a test says
 // (make CAP=, TSHARE=, IDLE=, RACE=, BIGSH=, KEYLIFE=, WIN=, DHMAX=, LIFE=: said here, before
 // the options below get their defaults). SYSID says so (VFLAGS bit 6), and no system
-// k15-studio ships may (make systems; tools/mkimage.py shipped).
+// k15-studio ships may (make systems; k15's tools/mkimage.py shipped).
 .set TESTOPTS, TEST
 .irp o, CAP, TSHARE, IDLE, RACE, BIGSH, KEYLIFE, WIN, DHMAX, LIFE
   .ifdef \o
@@ -46,11 +46,11 @@
 // The system and the image. What is assembled here is the system (make system:
 // $(B)/system.bin): the same bytes for every site, certificate and address, one for each
 // variant (PLAT, an address of its own or DHCP: OURIP, IPv6 or none: OURIP6, CRYPTO, ...).
-// tools/mkimage.py makes an image of it: behind the system's last byte (DESC, the end of
+// k15's tools/mkimage.py makes an image of it: behind the system's last byte (DESC, the end of
 // its read-only data) it puts the descriptor, the key, the certificate chain and the site,
 // all of them read-only data, never executed. The code reads them from x27 at run time:
 // `add x, x27, #DESC - robase + D_...` (a number where the code is assembled, as every
-// `LABEL - robase` is). The descriptor, version DVER (tools/mkimage.py has the same):
+// `LABEL - robase` is). The descriptor, version DVER (k15's tools/mkimage.py has the same):
 .equ DVER,          1
 .equ D_ROLAST,      0           // dword: the image's last qword, from robase (start.s: what moves)
 .equ D_BSSOFF,      4           // dword: the first BSS, from BASE: 2 MiB + the data's blocks (start.s)
@@ -73,7 +73,7 @@
                                 //        and 512 bytes more behind HS_FL); 7 zeros behind it
 .equ D_KEY,         80          // 32B:   our key d, times R mod n (`ecinit`: the curve register D)
 .equ D_EECERT,      112         // EECERT_LEN bytes; then zeros up to 8 bytes; the site, SITE_LEN bytes
-// What else tools/mkimage.py takes as known (it checks the site and the chain against it):
+// What else k15's tools/mkimage.py takes as known (it checks the site and the chain against it):
 // ETAG_AT, ETAG_LEN (pack.py's, in SYSID), OBMAX, CHMAX and the transcript's 64 KiB (below).
 .equ ETAG_AT,   33              // where a 304 has its ETag, quotes and all (tools/pack.py)
 .equ ETAG_LEN,  18
@@ -290,11 +290,11 @@
 
 // Handshake buffer (`hsnew`): 1 << HS_SHIFT bytes, the power of two from 4 KiB up that
 // holds the chain and 512 bytes more behind HS_FL. The image's: the descriptor's
-// D_HS_SHIFT, which tools/mkimage.py chooses so, up to 16; and it takes no chain of more
+// D_HS_SHIFT, which k15's tools/mkimage.py chooses so, up to 16; and it takes no chain of more
 // than 0x10000 - 5120 bytes (the transcript: the chain, and up to 4,883 bytes of the rest)
 // or more than 0x10000 - CHMAX - 0x200 (tls.s). What it counts on, it finds here:
 .if (CHMAX - 4080) | (VB - TR - 0x10000) | (OBMAX - 0x40000)
-  .error "tools/mkimage.py checks the chain and what port 80 says against CHMAX, TR's 64 KiB and OBMAX as they are"
+  .error "k15's tools/mkimage.py checks the chain and what port 80 says against CHMAX, TR's 64 KiB and OBMAX as they are"
 .endif
 .equ HS_OWNER,  0
 .equ HS_FLEN,   8
@@ -452,7 +452,7 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
 // (NLOW, EB, REGC) and the programs `vm` runs (X_...). The key is the descriptor's (D_KEY).
 .include "ec.inc"
 
-// SYSID: the system's last 16 bytes, for tools/mkimage.py (nothing here reads them): which
+// SYSID: the system's last 16 bytes, for k15's tools/mkimage.py (nothing here reads them): which
 // system this is, so that it makes an image only of what it knows, and with what this
 // variant needs (an IPv4 address, or none: DHCP; an IPv6 address, or none). VFLAGS: bit 0
 // OURIP, 1 OURIP6, 2 HZ, 3 VIRT, 4 CRYPTO, 5 TSO, 6 a system for tests (TESTOPTS), 7 DEBUG.
@@ -478,7 +478,7 @@ SYSID:  .ascii "k15a"
         .word DESC - robase, RAMSZ      // (where robase is: the system's length less this)
 // DESC: the system ends here (link.ld: `sysend`), and the image's own part begins: the
 // descriptor (os.s above: D_...), the key, EncryptedExtensions and Certificate as they are
-// sent (EECERT), the site (SITE: D_SITE_OFF). tools/mkimage.py puts them there.
+// sent (EECERT), the site (SITE: D_SITE_OFF). k15's tools/mkimage.py puts them there.
 .globl DESC
 DESC:
 .equ EECERT, DESC + D_EECERT

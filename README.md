@@ -60,11 +60,11 @@ An image is made in two steps, and only the first one assembles anything:
    same, byte for byte, for every site, certificate, key and address, and holds no secret.
    There is one for each variant: the platform, an address of its own or DHCP (`IP=` given
    or not, or `FIXIP=1`), IPv6 or none (`IP6=`, or `V6=1`), and options such as `CRYPTO`.
-2. **The image** (`tools/mkimage.py`, which `make` runs): the system, and behind its last
+2. **The image** (k15's `tools/mkimage.py`, which `make` runs): the system, and behind its last
    byte the descriptor, the key, the certificate chain and the site. Nothing of the system
    changes (for `PLAT=hz` one header field: the PE section's `SizeOfRawData`).
 
-The descriptor (`src/os.s`: `D_...`, and `tools/mkimage.py`) is 80 bytes of numbers the
+The descriptor (`src/os.s`: `D_...`, and `mkimage.py`) is 80 bytes of numbers the
 code reads at run time from `x27`: the addresses, where the site and its tables are, the
 answer of port 80, how long the chain is and how large a handshake buffer, and the two
 numbers the boot code needs to move the data and find the BSS (`ROLAST`, `BSSOFF`). All
@@ -74,14 +74,14 @@ DHCP and IPv6 are still left out of a system that does not have them.
 
 ```bash
 make systems     # systems/{hz,rpi4}-{dhcp,fixed}[-v6].bin and SHA256SUMS: what k15-studio ships
-python3 tools/mkimage.py SYSTEM build-hz/k15 IMAGE [-4 IPV4] [-6 IPV6]   # an image of a shipped system
-python3 tools/mkimage.py verify SYSTEM IMAGE   # IMAGE is SYSTEM byte for byte, and what follows it
+python3 ../k15/tools/mkimage.py SYSTEM build-hz/k15 IMAGE [-4 IPV4] [-6 IPV6]   # an image of a shipped system
+python3 ../k15/tools/mkimage.py verify SYSTEM IMAGE   # IMAGE is SYSTEM byte for byte, and what follows it
 ```
 
 `make systems` makes every system with the defaults alone, whatever the environment or the
 command line says (`TEST`, `CAP`, `KEYLIFE`, `DEBUG`...: a system made with any of them says
 so in its last 16 bytes, and `mkimage.py shipped` refuses it before a sum is written). Every
-image comes with `$(B)/made` (`tools/made.py`, in the form of k15's): the commit, the
+image comes with `$(B)/made` (k15's `tools/made.py`): the commit, the
 assembler, the system's variant, defines and hash, what the descriptor says, the chain's
 hash, how the site was packed, and the hashes of the image without its key.
 
@@ -92,13 +92,16 @@ a port-80 answer that is too long, or an image too large for the memory. What po
 may be 262,143 bytes at most, one less than `pack.py` allows: the code finds how much of an
 answer is built in the low 18 bits of its end (`P80=redirect` is a few hundred bytes).
 `verify` checks the image against its system byte for byte (but the hz PE header's
-`SizeOfRawData`), and behind it what the tool makes, as k15's does: every number of the
+`SizeOfRawData`), and behind it what the tool makes: every number of the
 descriptor and the site's tables that the system reads through leads inside the site (port
 80's answer, the responses, their heads, forms, 304s and ETags, the paths' records; the path
 table has an empty place), the certificate chain is `gen.py`'s and its first certificate is
 for the key, and memory, addresses and the handshake buffer are as the length, the variant
 and the chain make them. `make` runs the same check on what it makes. `make test` changes an
-image in 24 ways (`tools/verifytest.py`), each of which must be refused.
+image in 24 ways (k15's `tools/verifytest.py`), each of which must be refused.
+
+Every option, test and tool is in `docs/commands.md`; how it is put together in
+`docs/internals.md`; what was tested and measured, and what is left, in `docs/status.md`.
 
 ## Run
 

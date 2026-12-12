@@ -8,8 +8,10 @@ export LD_LIBRARY_PATH := $(CURDIR)/$(T)/lib/x86_64-linux-gnu
 # (toolchain/usr: binutils unpacked here; otherwise the system's aarch64-linux-gnu-*)
 X    ?= $(if $(wildcard $(T)/bin),$(T)/bin/,)aarch64-linux-gnu-
 SRC  := $(wildcard src/*.s) $(wildcard src/*.inc) $(wildcard test/*.s)
-# K15: where k15 is (its tools: ec.py for the system; gen.py and pack.py for an image).
+# K15: where k15 is. Its tools are used here as they are: ec.py for the system; gen.py, pack.py,
+# mkimage.py and made.py for an image; verifytest.py for `make test`.
 K15  ?= ../k15
+export K15
 
 # Strict ARMv8.0-A (BCM2711 Cortex-A72 has no AES, PMULL64, SHA2 or LSE).
 # TEST=1 (make test): test/drv.s stands at `_start` and runs routines one by one.
@@ -70,32 +72,32 @@ $(B)/ec.inc: tools/ecgen.py $(K15)/tools/ec.py
 system: $(B)/system.bin
 
 # ---- The image: the system, and behind it the descriptor, the key, the chain, the site ---
-# (tools/mkimage.py: what k15-studio does too. The image holds the private key: its owner's.
+# (k15's tools/mkimage.py: what k15-studio does too. The image holds the private key: its owner's.
 # What else it is made of: below, where gen.py's and pack.py's files are.)
-$(B)/kernel8.img: $(B)/system.bin tools/mkimage.py tools/made.py $(B)/ip $(B)/ip6
-	umask 077; python3 -B tools/mkimage.py $< $(N) $@ $(if $(IP),-4 $(IP)) $(if $(IP6),-6 $(IP6))
+$(B)/kernel8.img: $(B)/system.bin $(K15)/tools/mkimage.py $(K15)/tools/made.py $(B)/ip $(B)/ip6
+	umask 077; python3 -B $(K15)/tools/mkimage.py $< $(N) $@ $(if $(IP),-4 $(IP)) $(if $(IP6),-6 $(IP6))
 	@chmod go= $@
-	@python3 -B tools/made.py $(B) '$(X)as' $(ASFLAGS)
+	@python3 -B $(K15)/tools/made.py $(B) '$(X)as' $(ASFLAGS)
 	@python3 tools/sizes.py $(X)nm $(B)/os.elf $@ $(if $(V),-v,)
 
 # The systems k15-studio ships: every variant of PLAT=hz and rpi4 (an address of its own or
 # DHCP, IPv6 or none), each in systems/ as PLAT-{dhcp,fixed}[-v6].bin, with SHA256SUMS. Made
 # with the defaults alone, whatever the environment or the command line says: TEST=0, CRYPTO
 # as PLAT has it, every option empty (none). Each must say it is that variant and no other,
-# with no option of a test (tools/mkimage.py shipped), before its sum is written.
+# with no option of a test (k15's tools/mkimage.py shipped), before its sum is written.
 SYSTEMS := $(foreach p,hz rpi4,$(p)-dhcp $(p)-dhcp-v6 $(p)-fixed $(p)-fixed-v6)
 systems:
 	@rm -rf systems; set -e; for s in $(SYSTEMS); do \
 	  p=$${s%%-*}; f=0; v=0; case $$s in *-fixed*) f=1;; esac; case $$s in *-v6) v=1;; esac; \
 	  c=0; case $$p in hz) c=1;; esac; \
 	  $(MAKE) --no-print-directory B=build-sys/$$s PLAT=$$p FIXIP=$$f V6=$$v IP= IP6= TEST=0 CRYPTO=$$c $(OPTVARS:%=%=) system; \
-	  python3 -B tools/mkimage.py shipped $$s build-sys/$$s/system.bin; \
+	  python3 -B $(K15)/tools/mkimage.py shipped $$s build-sys/$$s/system.bin; \
 	  mkdir -p systems; cp build-sys/$$s/system.bin systems/$$s.bin; done
 	@cd systems && sha256sum $(SYSTEMS:%=%.bin) > SHA256SUMS && cat SHA256SUMS && du -cb $(SYSTEMS:%=%.bin) | tail -1
 
 # ---- Generated: the certificate and the site, by k15's tools as they are -----------------
 # K15 (above): where k15 is. Its tools/gen.py and tools/pack.py write into $(B)/k15, in
-# NASM's syntax; tools/mkimage.py takes from there what goes behind the system: gen.inc
+# NASM's syntax; its tools/mkimage.py takes from there what goes behind the system: gen.inc
 # (EECERT), regs.inc (the key: EDC), site.bin and site.inc. What tests and tools read is
 # copied to where k15 has it: $(B)/site.bin, site.json, page80.bin, ca.pem (what clients
 # must trust), name. ($(B)/k15 holds the private key: its owner's.)
@@ -189,7 +191,7 @@ CRYPTOG := sha setup aes tls send request conn timer tcp tcpnet ip6 ring pair
 test:
 ifneq ($(filter-out genet,$(or $(ARGS),all)),)
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
-	python3 -B tools/verifytest.py build-test/system.bin build-test/kernel8.img
+	python3 -B $(K15)/tools/verifytest.py build-test/system.bin build-test/kernel8.img
 	python3 test/unit.py build-test $(ARGS)
 	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15
 	python3 test/unit.py build-testx $(ARGS)

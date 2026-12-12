@@ -11,9 +11,9 @@ nm = subprocess.run([os.environ.get("X", (TC + "/bin/" if os.path.isdir(TC + "/b
                      build + "/os.elf"], capture_output=True, text=True, check=True,
                     env=dict(os.environ, LD_LIBRARY_PATH=os.path.abspath(TC + "/lib/x86_64-linux-gnu"))).stdout
 SYM = {p[2]: (int(p[0], 16), p[1]) for p in (l.split() for l in nm.splitlines()) if len(p) == 3}
-# What the image has behind its system (tools/mkimage.py: the descriptor, the key, EECERT,
+# What the image has behind its system (k15's tools/mkimage.py: the descriptor, the key, EECERT,
 # the site), as names too: where SITE and EECERT are, and the numbers the code reads there.
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+sys.path.insert(0, os.path.join(os.environ.get("K15", "../k15"), "tools"))
 import mkimage
 DESC = mkimage.descriptor(open(build + "/kernel8.img", "rb").read(), SYM["DESC"][0] - SYM["_start"][0])
 SYM["SITE"] = (SYM["robase"][0] + DESC["SITE_OFF"], "r")
@@ -158,7 +158,7 @@ def test_setup():
     HS, TSH, BUCKET, PSLOT, TSLOT = (sym(n) for n in ("HS_SHIFT", "TSHARE", "BUCKET", "PSLOT", "TSLOT"))
     CAP = SYM["CAP"][0] // BUCKET if "CAP" in SYM else 1 << 64   # (make CAP=n: buckets at most)
     c, hs = sym("EECERT_LEN"), 12                                # HS_SHIFT, as os.asm finds it (the descriptor's:
-    for _ in range(4):                                           # tools/mkimage.py chose it)
+    for _ in range(4):                                           # mkimage.py chose it)
         if c + 512 > (1 << hs) - 16: hs += 1
     assert hs == HS and c + 512 <= (1 << hs) - 16, "HS_SHIFT"
     def layout(lo, hi, HS):

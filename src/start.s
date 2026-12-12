@@ -66,7 +66,7 @@ apstart:
         and x9, x10, #-0x200000          // x9 = BASE
         // The BSS: the first processor's is the next block behind the data (BSSOFF from
         // BASE), and the data's last qword is ROLAST from robase: the descriptor's first
-        // qword (tools/mkimage.py) has both. The first processor reads it in the image (x2:
+        // qword (k15's tools/mkimage.py) has both. The first processor reads it in the image (x2:
         // where the data is), another where the first has moved it (x27): the image's is
         // zeros by then.
         add x27, x9, #0x200, lsl #12
@@ -76,7 +76,7 @@ apstart:
         ldr x3, [x8, #DESC - robase + D_ROLAST] // (w3 = ROLAST, and BSSOFF above it: a
         add x28, x9, x3, lsr #32         // qword, as the MMU being off asks)
         add x26, x28, #SHARED
-        add x19, x28, #0x800, lsl #12    // (x28 to x20: 12 MiB, tools/mkimage.py's BSS_TO_TABLES)
+        add x19, x28, #0x800, lsl #12    // (x28 to x20: 12 MiB, k15's mkimage.py: BSS_TO_TABLES)
         add x20, x19, #0x400, lsl #12
 .if VIRT
         tbnz x0, #0, 9f                  // another processor: all is made

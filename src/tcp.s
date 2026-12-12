@@ -586,7 +586,7 @@ tcp:    mov x16, x30
         tbnz w3, #7, .Lhn                // ended
         ubfx x0, x23, #0, #18            // so much of an answer is there (OB is 2^18 past x28,
         ldr w17, [x27, #DESC - robase + D_P80_ROOM] // which is 2 MiB-aligned, and P80_LEN is less:
-        cmp x0, x17                      // tools/mkimage.py); room for one more (P80_ROOM: 0
+        cmp x0, x17                      // k15's tools/mkimage.py); room for one more (P80_ROOM: 0
         b.hi .Lpbusy                     // for a long one, which goes when there is none)
         mov x0, x23
         bl respond                       // (at x0, which moves on; keeps w3)

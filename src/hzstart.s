@@ -66,7 +66,7 @@ pe:     .ascii "PE\0\0"
         // rounded up to 2 MiB, from the section's start: beyond the image's end, nothing
         // of it would be protected. VirtualAddress: the second page.
         .long RAMSZ - 0x200000, 0x1000
-        // SizeOfRawData: the system's here; tools/mkimage.py writes the image's (the file's
+        // SizeOfRawData: the system's here; k15's tools/mkimage.py writes the image's (the file's
         // length less the first page) when it puts the rest behind it. The one field of
         // the system that an image has otherwise: never executed, nor read by anything of ours.
         .long sysend - _start - 0x1000, 0x1000   // SizeOfRawData, PointerToRawData
