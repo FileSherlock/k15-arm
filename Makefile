@@ -24,7 +24,10 @@ ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
 # card is never asked to cut frames into segments, and the image has nothing of that (os.s: TSO); BIGSH=n (tests):
 # a processor has 2^n frames for it to cut (3); KEYLIFE, WIN, DHMAX: see os.s. (Said to make, not found in the
 # environment; $(B)/opts changes when they do, or when PLAT or TEST does: a directory's image is made anew.)
-OPTS := $(strip $(foreach v,CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX,$(if $(filter command line,$(origin $(v))),--defsym $(v)=$($(v)))))
+# LIFE=1 (tests): `setup` notes when we booted. Any of them, or TEST=1, marks the system as one for tests (os.s:
+# VFLAGS), which no system k15-studio ships is; a value said empty is none (`make systems` says them all so).
+OPTVARS := CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX LIFE
+OPTS := $(strip $(foreach v,$(OPTVARS),$(if $(and $(filter command line,$(origin $(v))),$($(v))),--defsym $(v)=$($(v)))))
 # CRYPTO=1: AES, GHASH and SHA-256 by the instructions of ARMv8's Cryptography Extension (aese, the 64-bit pmull,
 # sha256h: src/aesgcm.s, sha.s), and nothing of the S-box and the tables they replace. PLAT=hz has it unless
 # CRYPTO=0 is said (a Neoverse-N1 has them), virt only if CRYPTO=1 is. No image for a Pi 4: its cores have none of
@@ -69,19 +72,24 @@ system: $(B)/system.bin
 # ---- The image: the system, and behind it the descriptor, the key, the chain, the site ---
 # (tools/mkimage.py: what k15-studio does too. The image holds the private key: its owner's.
 # What else it is made of: below, where gen.py's and pack.py's files are.)
-$(B)/kernel8.img: $(B)/system.bin tools/mkimage.py $(B)/ip $(B)/ip6
+$(B)/kernel8.img: $(B)/system.bin tools/mkimage.py tools/made.py $(B)/ip $(B)/ip6
 	umask 077; python3 -B tools/mkimage.py $< $(N) $@ $(if $(IP),-4 $(IP)) $(if $(IP6),-6 $(IP6))
 	@chmod go= $@
+	@python3 -B tools/made.py $(B) '$(X)as' $(ASFLAGS)
 	@python3 tools/sizes.py $(X)nm $(B)/os.elf $@ $(if $(V),-v,)
 
 # The systems k15-studio ships: every variant of PLAT=hz and rpi4 (an address of its own or
-# DHCP, IPv6 or none), each in systems/ as PLAT-{dhcp,fixed}[-v6].bin, with SHA256SUMS. (With
-# the defaults: CRYPTO as PLAT has it, TSO; nothing else said to make.)
+# DHCP, IPv6 or none), each in systems/ as PLAT-{dhcp,fixed}[-v6].bin, with SHA256SUMS. Made
+# with the defaults alone, whatever the environment or the command line says: TEST=0, CRYPTO
+# as PLAT has it, every option empty (none). Each must say it is that variant and no other,
+# with no option of a test (tools/mkimage.py shipped), before its sum is written.
 SYSTEMS := $(foreach p,hz rpi4,$(p)-dhcp $(p)-dhcp-v6 $(p)-fixed $(p)-fixed-v6)
 systems:
-	@set -e; for s in $(SYSTEMS); do \
-	  f=0; v=0; case $$s in *-fixed*) f=1;; esac; case $$s in *-v6) v=1;; esac; \
-	  $(MAKE) --no-print-directory B=build-sys/$$s PLAT=$${s%%-*} FIXIP=$$f V6=$$v IP= IP6= system; \
+	@rm -rf systems; set -e; for s in $(SYSTEMS); do \
+	  p=$${s%%-*}; f=0; v=0; case $$s in *-fixed*) f=1;; esac; case $$s in *-v6) v=1;; esac; \
+	  c=0; case $$p in hz) c=1;; esac; \
+	  $(MAKE) --no-print-directory B=build-sys/$$s PLAT=$$p FIXIP=$$f V6=$$v IP= IP6= TEST=0 CRYPTO=$$c $(OPTVARS:%=%=) system; \
+	  python3 -B tools/mkimage.py shipped $$s build-sys/$$s/system.bin; \
 	  mkdir -p systems; cp build-sys/$$s/system.bin systems/$$s.bin; done
 	@cd systems && sha256sum $(SYSTEMS:%=%.bin) > SHA256SUMS && cat SHA256SUMS && du -cb $(SYSTEMS:%=%.bin) | tail -1
 

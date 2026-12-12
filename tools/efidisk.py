@@ -15,6 +15,7 @@ AAVMF in QEMU (EFI=1 tools/run-hz.sh). Written to a larger disk (tools/hz.sh dis
 GPT's copy is not at that disk's end: firmware finds it where the first one says.
 """
 import hashlib
+import os
 import struct
 import sys
 import uuid
@@ -97,6 +98,10 @@ if __name__ == "__main__":
     ident = hashlib.sha256(image).digest()
     ident = uuid.UUID(bytes=ident[:16], version=4).bytes_le + uuid.UUID(bytes=ident[16:], version=4).bytes_le
     disk = gpt(fat(image, ident[28:32]), ident)
-    with open(sys.argv[2], "wb") as f:
+    # (the disk holds the image, and with it the private key: for its owner's eyes only, from
+    # the moment it is made, and if it was there before)
+    fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as f:
         f.write(disk)
     print("%s: %d bytes, %s as EFI/BOOT/BOOTAA64.EFI" % (sys.argv[2], len(disk), sys.argv[1]))

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """mkimage.py SYSTEM GEN IMAGE [-4 IPV4] [-6 IPV6]: an image of a system and a site.
 mkimage.py verify SYSTEM IMAGE: that IMAGE is SYSTEM and what this would put behind it.
+mkimage.py shipped NAME SYSTEM: that SYSTEM is what make systems ships as NAME (hz-dhcp, ...).
 
 SYSTEM is a k15-arm system (make system: $(B)/system.bin; make systems: one for each
 variant), the same bytes for every site, certificate and address. GEN is where k15's
@@ -79,8 +80,25 @@ def variant(flags):
     """A system's name as `make systems` gives it (and what else it was made with)."""
     plat = "hz" if flags & F_HZ else "virt" if flags & F_VIRT else "rpi4"
     name = "%s-%s%s" % (plat, "fixed" if flags & F_OURIP else "dhcp", "-v6" if flags & F_OURIP6 else "")
-    more = [n for n, f in (("CRYPTO", F_CRYPTO), ("TSO", F_TSO), ("TEST", F_TEST), ("DEBUG", F_DEBUG)) if flags & f]
+    more = [n for n, f in (("CRYPTO", F_CRYPTO), ("TSO", F_TSO), ("test options", F_TEST), ("DEBUG", F_DEBUG)) if flags & f]
     return name + "".join(" " + m for m in more)
+
+
+# What each system k15-studio ships says it is: its name, and CRYPTO and TSO where its
+# platform has them by default (a Neoverse-N1's card cuts frames; a Pi 4 has neither).
+SHIPPED = {"hz": " CRYPTO TSO", "rpi4": ""}
+
+
+def shipped(name, system):
+    """That system is the one make systems ships as name: that variant, made with the
+    defaults alone (no option of a test, no DEBUG, CRYPTO and TSO as its platform has them).
+    Exits if not."""
+    flags = sysid(system)["flags"]
+    plat = name.split("-")[0]
+    want = name + SHIPPED.get(plat, "?")
+    if variant(flags) != want:
+        die("%s is the system %s, not %s: not one to ship (make systems makes it with the defaults alone)"
+            % (name, variant(flags), want))
 
 
 def nasm_db(text, name):
@@ -297,6 +315,9 @@ def verify(system, img):
 
 
 def main(argv):
+    if argv[:1] == ["shipped"] and len(argv) == 3:
+        shipped(argv[1], open(argv[2], "rb").read())
+        return
     if argv[:1] == ["verify"] and len(argv) == 3:
         system, img = (open(p, "rb").read() for p in argv[1:])
         sid, d = verify(system, img)

@@ -78,6 +78,13 @@ python3 tools/mkimage.py SYSTEM build-hz/k15 IMAGE [-4 IPV4] [-6 IPV6]   # an im
 python3 tools/mkimage.py verify SYSTEM IMAGE   # IMAGE is SYSTEM byte for byte, and what follows it
 ```
 
+`make systems` makes every system with the defaults alone, whatever the environment or the
+command line says (`TEST`, `CAP`, `KEYLIFE`, `DEBUG`...: a system made with any of them says
+so in its last 16 bytes, and `mkimage.py shipped` refuses it before a sum is written). Every
+image comes with `$(B)/made` (`tools/made.py`, in the form of k15's): the commit, the
+assembler, the system's variant, defines and hash, what the descriptor says, the chain's
+hash, how the site was packed, and the hashes of the image without its key.
+
 `build-hz/k15` stands for any folder where k15's `tools/gen.py` and `tools/pack.py` wrote
 (`gen.inc`, `regs.inc`, `site.inc`, `site.bin`). `mkimage.py` refuses what the system cannot
 take: an address for a system that asks by DHCP, none for one that has its own, a chain or

@@ -32,6 +32,17 @@
 
 .include "plat.inc"
 
+// TESTOPTS: 1 if this is a system for tests: TEST=1, or any of the options a test says
+// (make CAP=, TSHARE=, IDLE=, RACE=, BIGSH=, KEYLIFE=, WIN=, DHMAX=, LIFE=: said here, before
+// the options below get their defaults). SYSID says so (VFLAGS bit 6), and no system
+// k15-studio ships may (make systems; tools/mkimage.py shipped).
+.set TESTOPTS, TEST
+.irp o, CAP, TSHARE, IDLE, RACE, BIGSH, KEYLIFE, WIN, DHMAX, LIFE
+  .ifdef \o
+    .set TESTOPTS, 1
+  .endif
+.endr
+
 // The system and the image. What is assembled here is the system (make system:
 // $(B)/system.bin): the same bytes for every site, certificate and address, one for each
 // variant (PLAT, an address of its own or DHCP: OURIP, IPv6 or none: OURIP6, CRYPTO, ...).
@@ -444,8 +455,8 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
 // SYSID: the system's last 16 bytes, for tools/mkimage.py (nothing here reads them): which
 // system this is, so that it makes an image only of what it knows, and with what this
 // variant needs (an IPv4 address, or none: DHCP; an IPv6 address, or none). VFLAGS: bit 0
-// OURIP, 1 OURIP6, 2 HZ, 3 VIRT, 4 CRYPTO, 5 TSO, 6 TEST, 7 DEBUG.
-.set VFLAGS, (HZ << 2) | (VIRT << 3) | (TEST << 6)
+// OURIP, 1 OURIP6, 2 HZ, 3 VIRT, 4 CRYPTO, 5 TSO, 6 a system for tests (TESTOPTS), 7 DEBUG.
+.set VFLAGS, (HZ << 2) | (VIRT << 3) | (TESTOPTS << 6)
 .ifdef OURIP
   .set VFLAGS, VFLAGS | 1
 .endif
