@@ -92,9 +92,13 @@ a port-80 answer that is too long, or an image too large for the memory. What po
 may be 262,143 bytes at most, one less than `pack.py` allows: the code finds how much of an
 answer is built in the low 18 bits of its end (`P80=redirect` is a few hundred bytes).
 `verify` checks the image against its system byte for byte (but the hz PE header's
-`SizeOfRawData`), and every field of the descriptor against the chain, the site and the
-variant: where things are, that the site's tables and port 80's answer lie inside it, and
-the numbers worked out from others. (What the site's files say is `pack.py`'s.)
+`SizeOfRawData`), and behind it what the tool makes, as k15's does: every number of the
+descriptor and the site's tables that the system reads through leads inside the site (port
+80's answer, the responses, their heads, forms, 304s and ETags, the paths' records; the path
+table has an empty place), the certificate chain is `gen.py`'s and its first certificate is
+for the key, and memory, addresses and the handshake buffer are as the length, the variant
+and the chain make them. `make` runs the same check on what it makes. `make test` changes an
+image in 24 ways (`tools/verifytest.py`), each of which must be refused.
 
 ## Run
 

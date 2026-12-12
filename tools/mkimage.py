@@ -23,6 +23,15 @@ ETag place, where robase is, and RAMSZ. The image is made only of what they prom
 address for a system that wants one, and none for one that does not; a chain and a site
 that fit. This file is the reference for k15-studio's port, which makes the same bytes.
 
+`verify` (check(); make() runs it on what it made, and tools/made.py on what it describes)
+follows every number of the image's that the system reads through, as k15's does, and refuses
+an image unless each leads inside the part it is meant to: port 80's answer, every response
+(and its head), every path's record, the responses a request can get (the forms a response's
+flags name, and the 304s behind them, whose ETag is read where SYSID says) inside the site; the
+path table with an empty place (the walk ends there). EECERT must be as gen.py makes it, its
+first certificate for the key (unless the key is zeros: KEYLESS=1, an image to compare with
+that cannot sign). tools/verifytest.py tries 24 ways (`make test`).
+
 The image holds the private key: it is written for its owner's eyes only (0600).
 """
 import ipaddress
@@ -58,6 +67,9 @@ BLOCK = 0x200000                        # start.s, from BASE: the code's block, 
 BSS_TO_TABLES = 6 * BLOCK               # four BSS, the card's and the page tables' (x28 to x20: 12 MiB),
 MIN_TABLES = BLOCK                      # then the table space up to RAMSZ: 2 MiB of it at least
 EE = bytes.fromhex("080000020000")      # EncryptedExtensions, empty: what EECERT begins with (gen.py)
+NRESP = 0x7FFF                          # responses at most (bit 15 of C_AS: only the head; pack.py's limit)
+N256 = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551   # P-256's n
+R = 1 << 256                            # the key is stored as d R mod n (k15's tools/ec.py: Montgomery form)
 
 
 def die(msg):
@@ -240,9 +252,45 @@ def descriptor(img, at):
     return dict(zip(NAMES, DESC.unpack_from(img, at)))
 
 
+def chain_key(img, ee, chain, key):
+    """What is wrong with EECERT (chain bytes at ee) for the key (32 bytes, d R mod n): a
+    list. It must be what gen.py makes: EncryptedExtensions, then a Certificate message whose
+    every entry is a certificate (DER) without extensions, the first of them for this key (a
+    key of zeros, an image made KEYLESS=1 to compare with, cannot sign: it passes)."""
+    blob = img[ee:ee + chain]
+    if blob[:6] != EE or blob[6:7] != b"\x0b" or int.from_bytes(blob[7:10], "big") != chain - 10 \
+            or blob[10:11] != b"\0" or int.from_bytes(blob[11:14], "big") != chain - 14:
+        return ["EECERT is not EncryptedExtensions and a Certificate message of EECERT_LEN bytes"]
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec
+    certs, p = [], 14
+    while p < chain:
+        n = int.from_bytes(blob[p:p + 3], "big")
+        if p + 3 + n + 2 > chain or blob[p + 3 + n:p + 5 + n] != b"\0\0":
+            return ["EECERT's certificate list is not entries of a certificate and no extensions"]
+        try:
+            certs.append(x509.load_der_x509_certificate(blob[p + 3:p + 3 + n]))
+        except ValueError:
+            return ["EECERT holds something that is no certificate (entry %d)" % len(certs)]
+        p += 5 + n
+    if not certs:
+        return ["EECERT has no certificate"]
+    k = int.from_bytes(key, "little")
+    if k:
+        d = k * pow(R, -1, N256) % N256
+        pub = certs[0].public_key()
+        if k >= N256 or not d or not isinstance(pub, ec.EllipticCurvePublicKey) or pub.curve.name != "secp256r1" \
+                or ec.derive_private_key(d, ec.SECP256R1()).public_key().public_numbers() != pub.public_numbers():
+            return ["the key is not the one of EECERT's first certificate"]
+    return []
+
+
 def check(sid, at, img):
     """What is wrong with the image's own part (img from `at`, DESC, on), for the system sid
-    says: a list, empty if it is what make() makes of some chain, site and addresses."""
+    says: a list, empty if it is what make() makes of some chain, key, site and addresses.
+    Everything the code reads through a number of the image's is followed (src/os.s: D_...):
+    it must lie inside the part it is meant to (the chain, the site), so that no number makes
+    the system send, compare or read anything else."""
     if len(img) < at + D_EECERT:
         return ["it ends before its descriptor and key do"]
     d, bad = descriptor(img, at), []
@@ -260,37 +308,57 @@ def check(sid, at, img):
         bad.append("IP6: %s" % ("none, for a system with IPv6" if flags & F_OURIP6 else "one, for a system without IPv6"))
     if d["IP6S"] != (ip6sum(d["IP6"]) if flags & F_OURIP6 else 0):
         bad.append("IP6S is not the sum of IP6")
-    # the chain: as gen.py makes it, long enough for nothing to run out, and its buffer
-    chain, ee = d["EECERT_LEN"], at + D_EECERT
-    if chain + 5120 > TRANSCRIPT or CHMAX + chain + 0x200 > TRANSCRIPT or chain < 10:
-        bad.append("EECERT_LEN %d: 10 up to %d" % (chain, min(TRANSCRIPT - 5120, TRANSCRIPT - CHMAX - 0x200)))
-    elif len(img) < ee + chain or img[ee:ee + 6] != EE or img[ee + 6] != 11 \
-            or int.from_bytes(img[ee + 7:ee + 10], "big") != chain - 10:
-        bad.append("EECERT is not EncryptedExtensions and a Certificate of EECERT_LEN bytes")
-    elif d["HS_SHIFT"] != hs_shift(chain):
+    # the chain: as gen.py makes it, for this key, short enough for the transcript, its buffer
+    chain, ee, most = d["EECERT_LEN"], at + D_EECERT, min(TRANSCRIPT - 5120, TRANSCRIPT - CHMAX - 0x200)
+    if not 14 <= chain <= most or ee + chain > len(img):
+        return bad + ["EECERT_LEN %d: 14 up to %d, inside the image" % (chain, most)]
+    bad += chain_key(img, ee, chain, img[at + D_KEY:at + D_EECERT])
+    if d["HS_SHIFT"] != hs_shift(chain):
         bad.append("HS_SHIFT %d, for a chain that takes %d" % (d["HS_SHIFT"], hs_shift(chain)))
-    # the site: right behind the chain, to the image's end, and its tables inside it
-    site_at = ee + chain + -(ee + chain) % 8
-    n = d["SITE_LEN"]
-    if robase + d["SITE_OFF"] != site_at or (robase + d["SITE_OFF"]) % 8 or any(img[ee + chain:site_at]):
-        bad.append("SITE_OFF: not the 8-aligned place behind the chain (zeros between)")
-    elif site_at + n != len(img):
-        bad.append("SITE_LEN: the site does not end where the image does")
-    else:
-        mask, at_off, last = d["PT_MASK"], d["AT_OFF"], max(d["A_404"], d["A_405"], d["A_400"])
-        if mask & (mask + 1) or at_off != (mask + 1) * 8 or at_off + 16 * (last + 1) > n:
-            bad.append("PT_MASK, AT_OFF, A_40x: not a path table and a response table inside the site")
-        else:
-            for a in range(last + 1):
-                off, length = struct.unpack_from("<II", img, site_at + at_off + 16 * a)
-                if off + length > n:
-                    bad.append("response %d goes beyond the site" % a)
-                    break
-        p80 = d["P80_LEN"]
-        if not 1 <= p80 < OBMAX or d["P80_OFF"] + p80 > n:
-            bad.append("P80_OFF, P80_LEN: 1 up to %d bytes inside the site" % (OBMAX - 1))
-        elif (d["OBMAX_DIV_P80"], d["P80_ROOM"]) != (OBMAX // p80, max(0, 4096 - p80)):
-            bad.append("OBMAX_DIV_P80, P80_ROOM: not what P80_LEN makes")
+    # the site: 8-aligned behind the chain, to the image's end
+    n, site = d["SITE_LEN"], ee + chain + -(ee + chain) % 8
+    if robase + d["SITE_OFF"] != site or any(img[ee + chain:site]):
+        return bad + ["SITE_OFF: not the 8-aligned place behind the chain (zeros between)"]
+    if site + n != len(img):
+        return bad + ["SITE_LEN: the site does not end where the image does"]
+    u32 = lambda o: int.from_bytes(img[o:o + 4], "little")
+    u16 = lambda o: int.from_bytes(img[o:o + 2], "little")
+    # port 80's answer (seg.s): inside the site, and the numbers that go by its length
+    p80 = d["P80_LEN"]
+    if not 1 <= p80 < OBMAX or d["P80_OFF"] + p80 > n:
+        bad.append("P80_OFF, P80_LEN: 1 up to %d bytes inside the site" % (OBMAX - 1))
+    elif (d["OBMAX_DIV_P80"], d["P80_ROOM"]) != (OBMAX // p80, max(0, 4096 - p80)):
+        bad.append("OBMAX_DIV_P80, P80_ROOM: not what P80_LEN makes")
+    # the tables (pack.py): the path table, then the responses, 16 bytes each, the last of
+    # them the 400 (so many as A_40x say: 0 up to the largest); each response inside the site
+    mask, at_off, nresp = d["PT_MASK"], d["AT_OFF"], max(d["A_404"], d["A_405"], d["A_400"]) + 1
+    if mask & (mask + 1) or at_off != (mask + 1) * 8 or nresp > NRESP or at_off + 16 * nresp > n:
+        return bad + ["PT_MASK, AT_OFF, A_40x: not a path table and a table of up to %d responses inside the site" % NRESP]
+    resp = [struct.unpack_from("<IIII", img, site + at_off + 16 * i) for i in range(nresp)]
+    for i, (off, length, head, _) in enumerate(resp):
+        if off + length > n or head > length:
+            return bad + ["response %d is not inside the site (its head inside it)" % i]
+    # the path table (`record`): the walk ends at an empty place; a path's record is inside the
+    # site, and so is every response its request can get (`pick`: the forms its flags name,
+    # two and four on, and with flag 8 behind each the 304, whose ETag is read where pack.py
+    # puts it)
+    empty = False
+    for slot in range(mask + 1):
+        off = u32(site + 8 * slot + 4)
+        if not off:
+            empty = True
+            continue
+        if off + 4 > n or off + 4 + u16(site + off + 2) > n:
+            return bad + ["path table place %d: its record is not inside the site" % slot]
+        r = u16(site + off)
+        fl = resp[r][3] if r < nresp else 0
+        forms = [r] + ([r + 2] if fl & 6 else []) + ([r + 4] if fl & 4 else [])
+        if any(f + (1 if fl & 8 else 0) >= nresp for f in forms):
+            return bad + ["path table place %d: response %d (or a form of it) is not in the table" % (slot, r)]
+        if fl & 8 and any(resp[f + 1][1] < sid["etag_at"] + sid["etag_len"] for f in forms):
+            return bad + ["path table place %d: a 304 of response %d is too short for its ETag" % (slot, r)]
+    if not empty:
+        bad.append("the path table has no empty place: a path that is not there would be looked for for ever")
     return bad
 
 

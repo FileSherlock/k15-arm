@@ -180,6 +180,7 @@ dis: all
 # groups whose code is another without it run in two images more, built with NOTSO=1.
 # And two with CRYPTO=1 (QEMU's Cortex-A72 has the instructions): everything in the smallest
 # image, and in the one that has everything the groups that reach AES or SHA-256.
+# Before them, mkimage.py's `verify`: the first image passes, and changed in 24 ways none does.
 # The Pi's own card (src/genet.s) has one group, genet, and that runs in two images made for
 # the Pi, the smallest and the one with everything: its registers are RAM there (plat.inc).
 TESTIP := 10.0.2.15
@@ -188,6 +189,7 @@ CRYPTOG := sha setup aes tls send request conn timer tcp tcpnet ip6 ring pair
 test:
 ifneq ($(filter-out genet,$(or $(ARGS),all)),)
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
+	python3 -B tools/verifytest.py build-test/system.bin build-test/kernel8.img
 	python3 test/unit.py build-test $(ARGS)
 	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15
 	python3 test/unit.py build-testx $(ARGS)
