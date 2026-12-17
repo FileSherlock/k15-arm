@@ -33,8 +33,8 @@ bytes of code and 16 of data less than software crypto (`make PLAT=hz CRYPTO=0`:
 An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,204 + 1,156, 11,704 + 1,200,
 12,248 + 1,208) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
 extensions, `GENET` v5 Ethernet without TSO); its driver is unit-tested against RAM-backed
-registers in `make test`, and the image has run on a Pi 4 Model B (DHCP, four cores, the
-site over TLS 1.3; `docs/status.md`).
+registers in `make test`, and the image has run on a Pi 4 Model B (DHCP or an address built
+in, four cores, the site over TLS 1.3; `docs/status.md`).
 
 ## Build
 

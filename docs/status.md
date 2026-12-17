@@ -71,8 +71,9 @@ The whole account, with its numbers and dates.
   and received into, what the firmware had left there. Every second frame never went out
   (each DHCP REQUEST among them) and every second came in elsewhere. A word at a time now,
   and `drain` reads them so too. Found with `DEBUG=1`, a mark after each step of `setup` and
-  a print of the descriptors as the card has them. Not yet seen there: the watchdog reset,
-  an address built in, IPv6, a DHCP renewal, the rates.
+  a print of the descriptors as the card has them. `rpi4-fixed.bin` too (the same day): its
+  address built in, the site verified against its CA, port 80 sending to https://. Not yet
+  seen there: the watchdog reset, IPv6, a DHCP renewal, the rates.
 - **Runs on Hetzner Cloud ARM64 servers** (`PLAT=hz`): a CAX is QEMU's virt under KVM on
   Neoverse-N1 cores, entered at EL1 by kexec from its Debian (`tools/hz.sh`). On a CAX21
   (4 cores, 2026-12-08), asked by two x86 servers in the same location (`tools/hzload.sh`;
@@ -153,7 +154,7 @@ The whole account, with its numbers and dates.
 
 ## What is left
 
-1. The Pi 4 beyond its first run (above): an address built in (`IP=`), IPv6, the watchdog
+1. The Pi 4 beyond its first run (above): IPv6, the watchdog
    reset (a fault, or a stuck draw), many clients at once and a day's uptime. (The two
    index registers get 0x10000 after 0xffff from us, as from U-Boot's transmit side; Linux
    masks. Frames shorter than 60 bytes count on the MAC's own padding: a SYN-ACK is 58.)
