@@ -33,7 +33,8 @@ bytes of code and 16 of data less than software crypto (`make PLAT=hz CRYPTO=0`:
 An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,204 + 1,156, 11,704 + 1,200,
 12,248 + 1,208) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
 extensions, `GENET` v5 Ethernet without TSO); its driver is unit-tested against RAM-backed
-registers in `make test`, but the image has not been run on a physical Pi 4.
+registers in `make test`, and the image has run on a Pi 4 Model B (DHCP, four cores, the
+site over TLS 1.3; `docs/status.md`).
 
 ## Build
 
@@ -45,7 +46,7 @@ make                                             # -> build-virt/kernel8.img (QE
 make CRYPTO=1                                    # the same, with AES, PMULL and SHA2 instructions
 make IP=10.0.2.15 IP6=fd00:15::15 NAME=example.org SITE=www   # an IPv4 address of its own + IPv6
 make PLAT=hz IP=203.0.113.7 NAME=203.0.113.7 CERT=cert-hz     # -> build-hz/, for an ARM64 server
-make PLAT=rpi4 IP=192.168.1.50 NAME=example.org  # -> build/kernel8.img for a Pi 4 (untested)
+make PLAT=rpi4 IP=192.168.1.50 NAME=example.org  # -> build/kernel8.img for a Pi 4
 ```
 
 Without `IP=` the image asks a DHCP server for its address, and asks to keep it when half
@@ -169,7 +170,7 @@ All of these were measured with software crypto (`CRYPTO=0`). What `PLAT=hz` bui
 the cores' AES, PMULL and SHA2 instructions: in QEMU sealing is 4.21 instructions a byte
 instead of 20.5, and a handshake 493,000 instead of 669,000 (not yet measured on a server).
 
-On a Raspberry Pi 4 (untested on hardware): `make PLAT=rpi4 ...`, then copy `start4.elf`,
+On a Raspberry Pi 4: `make PLAT=rpi4 ...`, then copy `start4.elf`,
 `fixup4.dat` and `bcm2711-rpi-4-b.dtb` from
 [raspberrypi/firmware](https://github.com/raspberrypi/firmware) `boot/` and
 `build/kernel8.img` to a FAT32 SD card, with a `config.txt` of `arm_64bit=1`,

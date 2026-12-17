@@ -3453,8 +3453,9 @@ def test_genet():
     that has no such card: its registers are RAM there (plat.inc), and the card is this test,
     which writes what a GENET would have written before a call and reads what it would see
     after; or, where it must do something by itself, the second processor (test/drv.s:
-    tgcard). Nothing here has seen a real one: the layout is Linux's bcmgenet.h and U-Boot's
-    bcmgenet.c, as genet.s has it.
+    tgcard). The layout is Linux's bcmgenet.h and U-Boot's bcmgenet.c, as genet.s has it.
+    What a real one does otherwise (it takes a word at a time: an `stp` loses its upper word)
+    RAM cannot show: that was found on a Pi 4.
     `drain`: the frames the card has put in (RDMA's producer index ahead of our consumer
     index, 16 bits of each: what is above them in the card's is its count of discards) go to
     the rings (`rput`: whose, as in test_ring), from the buffers their descriptors name, less

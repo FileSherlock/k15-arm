@@ -1,7 +1,8 @@
 // genet.s: `nicinit`, `drain`, `txbuf`, `txgo`, `txkick` — the Raspberry Pi 4's Ethernet: the
 // BCM2711's GENET v5 with a BCM54213PE on its MDIO bus (address 1), polled: no interrupts.
 // After U-Boot's drivers/net/bcmgenet.c (the order of things, ring 16, the indices) and
-// Linux's bcmgenet.h and broadcom.c (the names). NEVER RUN ON A CARD: QEMU has no GENET.
+// Linux's bcmgenet.h and broadcom.c (the names). Run on a Pi 4 Model B (docs/status.md); its
+// registers take a word at a time, the descriptors' too (`nicinit`). QEMU has no GENET.
 // (What runs without one, `make test` does, all of it, in an image made for that, where
 // the card's registers are RAM and a second processor is the PHY and the firmware:
 // plat.inc, test_genet in test/unit.py.)
@@ -97,9 +98,11 @@ nicinit:
         mov w1, #0x8000                  // every descriptor gets its buffer; a receive one
         movk w1, #0x0800, lsl #16        // says: the card's (DMA_OWN), 2048 bytes of room
 3:      add w3, w19, #0x80, lsl #12      // (a transmit buffer: 512 KiB on)
-        stp w1, w19, [x4], #8
-        str wzr, [x4], #4
-        stp wzr, w3, [x5], #8
+        str w1, [x4], #4                 // (a word at a time: the card's registers take no
+        str w19, [x4], #4                // pair. On a Pi 4 an `stp` to an 8-aligned descriptor,
+        str wzr, [x4], #4                // every second, wrote its first word and not the
+        str wzr, [x5], #4                // address: the card sent from, and received into,
+        str w3, [x5], #4                 // the firmware's buffers there)
         str wzr, [x5], #4
         add x19, x19, #2048
         tst x19, #0x7ffff                // (until x19 is where the transmit buffers begin)
@@ -193,7 +196,8 @@ drain:  movz x16, #GENET_HI, lsl #16
         dmb oshld                        // (what the card says comes before what it wrote: readl)
         add x3, x16, w7, uxtb #2         // its descriptor: which, the count's low 8 bits
         add x3, x3, w7, uxtb #3          // say; 12 bytes each
-        ldp w4, w1, [x3]
+        ldr w4, [x3]                     // (a word at a time, as `nicinit` writes them)
+        ldr w1, [x3, #4]
         ubfx w2, w4, #16, #12            // the length, with two bytes of padding in front
         sub w2, w2, #2                   // (RBUF_ALIGN_2B)
         mov w3, #1518

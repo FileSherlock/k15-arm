@@ -2,7 +2,7 @@
 
 The whole account, with its numbers and dates.
 
-## Status (2026-12-08; the tools: 2026-12-12)
+## Status (2026-12-08; the tools: 2026-12-12; the Pi 4: 2026-12-17)
 
 - **Works in QEMU** (`PLAT=virt`, virtio-net): boot into W^X page tables, ARP, TCP with SYN
   cookies and retransmission, TLS 1.3 (X25519, ECDSA P-256, AES-128-GCM), the static site,
@@ -60,16 +60,19 @@ The whole account, with its numbers and dates.
   test/unit.py); k15's checks and `acktest.py` (with loss and reordering too) pass with it
   on 1 and 4 processors, and `dhcptest.sh` and `racetest.sh`. In QEMU only: never on a real
   Neoverse-N1 (no check at boot: a processor without them faults at the first, and resets).
-- **Never run on hardware:** all of `genet.s` on a card (QEMU's `raspi4b` has no GENET; but
-  every instruction of it runs in `make test`, group `genet`, in two images made for the Pi
-  whose devices are RAM there, `DEVS` in plat.inc: test/unit.py is the card between the
-  calls, and a second processor where a card must act by itself: the PHY, the firmware's
-  mailbox, a card that sends. No bug was found that way; what a real card does otherwise,
-  it cannot show), `rand`'s
-  RNG200 path (and its lock, `RNGL`), the firmware's hand-over, the watchdog reset, the
-  start of the Pi's other three cores (`apspin` and GO in `start.s`: in QEMU's `raspi4b`
-  only with gdb in the RNG200's place). QEMU's `raspi4b` runs `start.s` up to the RNG200
-  and no further. Expect bring-up work on a real Pi 4.
+- **Runs on a Raspberry Pi 4** (Model B, 1 GiB; 2026-12-17, firmware 1.20260915, started
+  over the network by its bootloader): the firmware's hand-over, RNG200,
+  the firmware's MAC address, GENET and the PHY, all four cores
+  (`apspin`, GO), DHCP from a home router, and the site over TLS 1.3 and the port-80 page:
+  `rpi4-dhcp.bin` as `make systems` makes it, ten requests in a row answered. One bug, which
+  `make test` could not show (its card's registers are RAM): `nicinit` wrote each
+  descriptor's first two words with one `stp`. GENET takes no pair: where the descriptor is
+  8-aligned (every second one, of 12 bytes) the address was lost, and the card sent from,
+  and received into, what the firmware had left there. Every second frame never went out
+  (each DHCP REQUEST among them) and every second came in elsewhere. A word at a time now,
+  and `drain` reads them so too. Found with `DEBUG=1`, a mark after each step of `setup` and
+  a print of the descriptors as the card has them. Not yet seen there: the watchdog reset,
+  an address built in, IPv6, a DHCP renewal, the rates.
 - **Runs on Hetzner Cloud ARM64 servers** (`PLAT=hz`): a CAX is QEMU's virt under KVM on
   Neoverse-N1 cores, entered at EL1 by kexec from its Debian (`tools/hz.sh`). On a CAX21
   (4 cores, 2026-12-08), asked by two x86 servers in the same location (`tools/hzload.sh`;
@@ -150,14 +153,10 @@ The whole account, with its numbers and dates.
 
 ## What is left
 
-1. A real Pi 4: `make NAME=...` (or `IP=...`), SD card as `tools/run.sh` says, `DEBUG=1`
-   and a serial cable first. Suspects in order: `nicinit` (mailbox, GENET reset, PHY,
-   link), the RGMII delays, RNG200, `RAMSZ`, then the other cores' wake-up (`apspin`, GO
-   read around the cache, the stub zeroed last) and `RNGL`. (`genet.s` reads and writes
-   the card's registers in pairs, `ldp`/`stp`, in places: two accesses of 32 bits each.
-   The two index registers get 0x10000 after 0xffff from us, as from U-Boot's transmit
-   side; Linux masks. `ID_MODE_DIS` is cleared as Linux does for "rgmii-rxid"; U-Boot sets
-   it. Frames shorter than 60 bytes count on the MAC's own padding.)
+1. The Pi 4 beyond its first run (above): an address built in (`IP=`), IPv6, the watchdog
+   reset (a fault, or a stuck draw), many clients at once and a day's uptime. (The two
+   index registers get 0x10000 after 0xffff from us, as from U-Boot's transmit side; Linux
+   masks. Frames shorter than 60 bytes count on the MAC's own padding: a SYN-ACK is 58.)
 2. Requests on kept connections stop at 1.9 times one processor's, plain connections at
    one's (the table above): probably the host's side of the one queue pair (see there),
    else the first processor's `drain`. More queues (virtio's `MQ`) would answer either,

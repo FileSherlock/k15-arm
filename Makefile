@@ -1,6 +1,6 @@
 # k15-arm: PLAT=virt (default: QEMU -M virt), hz (an ARM64 cloud server such as Hetzner CAX:
 # QEMU's virt under KVM, EL1, virtio over PCI, UEFI or kexec; tools/hz.sh), or rpi4
-# (Raspberry Pi 4, BCM2711: untested on hardware). V=1 shows per-routine byte sizes.
+# (Raspberry Pi 4, BCM2711). V=1 shows per-routine byte sizes.
 PLAT ?= virt
 B    ?= $(if $(filter hz,$(PLAT)),build-hz,$(if $(filter virt,$(PLAT)),build-virt,build))
 T    := toolchain/usr

@@ -82,7 +82,7 @@ apstart:
         tbnz x0, #0, 9f                  // another processor: all is made
 .else
         tbz x0, #0, 2f
-        // Another processor (NOT RUN ANYWHERE YET: QEMU's raspi4b comes this far, and its
+        // Another processor (on a Pi 4 all three come; QEMU's raspi4b comes this far, and its
         // first processor never says go: it has no GENET): it waits here, out of the stub,
         // which is zeroed below, until the first has made everything it will read (`cpus`:
         // GO, in the card's block, which the first writes around its cache; we read around
