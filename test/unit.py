@@ -1,7 +1,7 @@
 """unit.py BUILD [name ...]: routines of the image, one by one, in QEMU (virt, Cortex-A72,
 EL2), against Python. test/drv.s runs the calls this file lists and writes what they left.
 Each test_* function below makes calls and says what must come out; `make test`."""
-import hashlib, hmac as HM, os, random, select, socket, struct, subprocess, sys, tempfile, time
+import hashlib, hmac as HM, os, random, re, select, socket, struct, subprocess, sys, tempfile, time
 
 IN, OUT, BSS, LOAD = 0x42000000, 0x43000000, 0x41000000, 0x40000000
 build = sys.argv[1]
@@ -3502,11 +3502,21 @@ def test_genet():
     agreed); what it asked and told the PHY, in order (the clock delays as Linux sets them
     for "rgmii-rxid", the link's state until it is up and negotiated); x19 512 KiB on,
     x20-x22 as they were. The last one's block is where a real start has it, and a frame
-    after it, with x26 as that start has it, is in the buffer `nicinit`'s descriptor names."""
+    after it, with x26 as that start has it, is in the buffer `nicinit`'s descriptor names.
+    And in genet.s no access wider than a word, nor a pair, but those to memory named here
+    (the card's block, the BSS): the card takes a word at a time, which RAM does not show."""
     r, bad, checks = Run(), 0, []
     def fail(what):
         nonlocal bad
         bad += 1; print("FAIL genet:", what)
+    ram = {"stp x2, x1, [x19]", "ldur x10, [x19, #20]", "str x10, [x28, #MAC]",   # the mailbox's
+           "ldr q0, [x28, x16]", "str q0, [x17, x16]"}                         # message; txgo's copy
+    wide = re.compile(r"(ldn?p|stn?p|ld[1-4]|st[1-4])\s|(ld[a-z]*r|st[a-z]*r)\s+[xqdv]")
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "genet.s"))
+    for n, line in enumerate(src, 1):
+        code = re.sub(r"^\s*\w*:", "", line.split("//")[0]).strip()
+        if wide.match(code) and code not in ram:
+            fail(f"genet.s:{n}: {code}: the card takes a word at a time (or name the memory here)")
     G = sym("GENET")
     RD, TD = G + sym("RDMA"), G + sym("TDMA")
     RP, RC = RD + sym("DMA_PROD_INDEX_R"), RD + sym("DMA_CONS_INDEX_R")
