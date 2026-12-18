@@ -200,8 +200,36 @@ The whole account, with its numbers and dates.
   rates from there (k15's `bench.c` on this network's PC, 8 s): 750 to 990 handshakes a
   second with 64 at a time (the processors 80 to 94% busy, 42 C after 10 s), 620 one at a
   time (median 1.19 ms, the processors 12% busy), no frame lost. It does not answer a ping.
-- **Size:** Pi image 11,248 bytes of code + 1,152 of data (+ the site; the data has the
-  descriptor and the chain) with an address of its own; 11,748 + 1,204 as it asks for one;
+- **Energy Efficient Ethernet off (genet.s, 56 bytes):** the Pi's PHY offers it from power-on.
+  With it, of requests that follow an answer at once, one in 250 was lost on the way in and
+  came again after the client's 200 ms (plain port 80 too; none with 2 ms between them; the
+  PC's own EEE on or off made no difference; Raspberry Pi OS, which has EEE on, lost one in
+  400 the same way on the same Pi and cable, and none with `ethtool --set-eee eth0 eee off`): 1,100 to 1,280 requests a second on one kept
+  connection. Without the offer: none of 12,000, and 6,600 to 8,800 a second; 725 handshakes
+  a second with 64 or 512 at a time, 450 to 650 one at a time, 78,000 to 90,000 requests on
+  kept connections (bench.c, 15 s a row).
+- **Next to Raspberry Pi OS and nginx, on the same Pi 4, card slot and cable** (2026-12-18/19;
+  Raspberry Pi OS Lite trixie, Linux 6.18, nginx 1.26.3 with OpenSSL 3.5.10 and k15's
+  `bench/nginx.conf`, four workers, the same page and certificate; `bench.c` on the PC, 15 s a
+  row; k15 as `PLAT=rpi4 MON=1`, EEE off in both):
+  | | k15 | nginx |
+  |---|---|---|
+  | new TLS 1.3 connections a second, 64 and 512 at a time | 725 | 1,520 to 1,550 |
+  | the same, one at a time | 450 to 650 (1.1 to 1.8 ms) | 366 (2.4 ms) |
+  | requests a second on kept connections, 64 at a time | 89,800 (0.60 ms) | 44,500 (1.08 ms) |
+  | the same, 512 at a time | 77,900 | 41,500 |
+  | the same, one connection | 6,600 to 8,800 | 7,200 |
+  | warmest under these rows | 45.7 C | 57.4 C |
+  | with nobody asking, after seven minutes | 39.4 C | 41 to 42 C (at 600 MHz) |
+  | memory in use | the 2 MiB a processor, fixed | 887 MB of 2.8 GB under load (190 MB a worker) |
+  | on the card | 14 KB and the firmware's files | 3.9 GB |
+  | from the kernel's start to serving | not timed; it answered 9 s after power | 20 s (`systemd-analyze`, second start) |
+  As Raspberry Pi OS comes (EEE on) it lost the frames k15 lost before the fix: 1,970 requests
+  a second on one kept connection, the slowest thousandth 205 ms, and 1 s for some new
+  connections. Linux runs the processors at 1.8 GHz (`arm_boost=1`); k15 at what the firmware
+  leaves without it, which was not looked at.
+- **Size:** Pi image 11,304 bytes of code + 1,152 of data (+ the site; the data has the
+  descriptor and the chain) with an address of its own; 11,804 + 1,204 as it asks for one;
   12,292 + 1,212 with IPv6 too (virt, which has TSO: 11,392 + 1,032, 11,892 + 1,084,
   12,480 + 1,088; with `CRYPTO=1`: 10,984 + 1,016, 11,484 + 1,068, 12,072 + 1,072; hz,
   which has TSO, `CRYPTO` and the EFI entry: 11,620 + 1,020, 12,120 + 1,064, 12,708 + 1,076;

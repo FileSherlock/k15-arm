@@ -3818,7 +3818,8 @@ def test_genet():
         a1, a2, aux = random.getrandbits(16), random.getrandbits(16), random.getrandbits(16) & ~0x700 | k << 8
         link = [[0x7949, 0x794d, 0x7969, 0x796d], [0x796d], [0x0004, 0x0020, 0xffdb, 0x0024]][k % 3]     # LSTATUS 4, ANEGCOMPLETE 0x20
         said += [a1, a2] + link + [aux]
-        asked += [0x04387007, 0x08380000, 0x04388107 | a1, 0x043c0c00, 0x083c0000, 0x043c8c00 | a2 & 0x1ff] + [0x08210000] * len(link) + [0x08390000]
+        asked += [0x04387007, 0x08380000, 0x04388107 | a1, 0x043c0c00, 0x083c0000, 0x043c8c00 | a2 & 0x1ff,
+                  0x042d0007, 0x042e003c, 0x042d4007, 0x042e0000, 0x04201200] + [0x08210000] * len(link) + [0x08390000]
         runs.append((k, blk, mac, ext, rp, tc, aux))
     mlog = r.space(4 * len(asked) + 4)
     z, zb = r.space(160), bytearray(160)

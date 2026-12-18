@@ -132,6 +132,26 @@ nicinit:
         movk w1, #0x8c00
         bfxil w1, w0, #0, #9
         bl mdio
+        // Energy Efficient Ethernet is not offered: the PHY offers it from power-on and does
+        // it by itself, and a frame that came while the link went to rest was lost, one in
+        // 250 of those that follow an answer of ours at once (seen on a Pi 4: 200 ms each,
+        // until the client sent it again; Linux, which has it on, lost them as well). Register
+        // 0x3c of device 7, by way of registers 13 and 14, is 0, and the link is negotiated
+        // anew (BMCR: ANENABLE | ANRESTART), which the wait below sees through.
+        movz w1, #0x042d, lsl #16
+        movk w1, #0x0007
+        bl mdio
+        movz w1, #0x042e, lsl #16
+        movk w1, #0x003c
+        bl mdio
+        movz w1, #0x042d, lsl #16
+        movk w1, #0x4007
+        bl mdio
+        movz w1, #0x042e, lsl #16
+        bl mdio
+        movz w1, #0x0420, lsl #16
+        movk w1, #0x1200
+        bl mdio
 5:      movz w1, #0x0821, lsl #16        // BMSR: until the link is up and negotiated
         bl mdio
         tbz w0, #2, 5b                   // (LSTATUS)

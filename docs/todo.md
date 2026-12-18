@@ -17,6 +17,21 @@
   `-mon` variant in mkimage.py to Go (`release.sh` stops at them), a tick for it when a Pi's
   card is written, and Your sites shows what mon.py prints. Not for hz yet (no nap there,
   so no load; the rest would work).
+- The Pi 4 next to nginx: match or beat it in new TLS 1.3 connections a second (2026-12-19:
+  725 against nginx's 1,520 to 1,550 with 64 and 512 at a time, on the same Pi; the table is
+  in docs/status.md, "Next to Raspberry Pi OS and nginx"). Everything else there k15 has.
+  - First, where a handshake's 5.5 ms of processor go: `make bench` (instructions per
+    routine) for X25519, the P-256 signature and its preparation (`stock`), SHA-256, AES-GCM.
+    OpenSSL does one on a Cortex-A72 in about 2.6 ms, the kernel and nginx included.
+  - The clock: Linux runs at 1.8 GHz (`arm_boost=1` in config.txt), k15 at what the firmware
+    leaves without it. To be read on the rig (the mailbox's get clock rate) and tried with
+    `arm_boost=1`: up to a fifth, for no bytes.
+  - Then the arithmetic, where bytes buy the most cycles, and what that costs in bytes: the
+    rule is as few bytes as possible, so how many are worth it is the user's to say.
+  - Measure as the table was: the SD card has Raspberry Pi OS with nginx set up (without
+    the card the Pi netboots k15), `bench.c`, 15 s a row, EEE off on the Linux side.
+- EEE, left: one run of k15 with the PC's own EEE on again (it was off for the runs after
+  the fix), and the four rpi4 systems made anew with the fix (`make systems`).
 - The Pi 5 (a real port):
   - Cortex-A76 has AES, PMULL and SHA2: the `CRYPTO` path of `PLAT=hz` applies.
   - A 3-pin UART connector of its own: the Debug Probe's JST cable fits it.
