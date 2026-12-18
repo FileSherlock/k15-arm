@@ -5,6 +5,8 @@
   .equ UART,    0x09000000          // PL011
   .equ VIRTIO,  0x0a000000          // virtio-mmio slots (0x200 each)
   .equ ECAM,    0x4010000000        // PCIe configuration: bus << 20 | device << 15 | function << 12
+  .equ GICD,    0x08000000          // GICv2: the distributor (GICD_CTLR; ISENABLER0 = 0x100),
+  .equ GICC,    0x08010000          // a processor's interface (GICC_CTLR, PMR = 4): `nap`'s timer
 .else
 .if TEST                            // (make test, the Pi's image: QEMU's virt has none of these
   .equ DEVS,    0xa0000000          // devices. There each is so much lower: RAM that nothing else

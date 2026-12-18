@@ -74,6 +74,38 @@ The whole account, with its numbers and dates.
   a print of the descriptors as the card has them. `rpi4-fixed.bin` too (the same day): its
   address built in, the site verified against its CA, port 80 sending to https://. Not yet
   seen there: the watchdog reset, IPv6, a DHCP renewal, the rates.
+- **A processor with nothing to do rests** (the Pi and virt; not hz; 2026-12-18): a turn of
+  `poll` that found no frame, nobody's timer due among fewer than 256 who wait (`NAPQ`) and
+  no signature to prepare ends in a `nap`, 38 us at most. On a Pi that is a `wfe`, which the
+  counter's event stream ends (`CNTHCTL_EL2`: bit 10 of 54 MHz; `apstart`), with no
+  interrupt set up: 32 bytes. QEMU has no event stream and its `wfe` does not wait, so virt
+  waits with `wfi` for the EL2 timer's interrupt, masked, through the GIC (88 bytes): the
+  same turns, the same 38 us, and a host that shows it. Before, every processor that takes
+  frames ran its loop without rest: a Pi 4 at full power with nobody asking. **Not seen
+  on a Pi**: that the stream ends a `wfe` in EL2 there (the architecture says so; a Pi where
+  it did not would answer nothing: `make NAPQ=0` is the image without the nap, to tell),
+  the temperature and the power with and without. In QEMU (virt, `NOTSO=1`, no `CRYPTO`: what
+  a Pi's image has but for the card; k15's `bench.c` over a tap, a 16-core x86 host, 8 s
+  each; the host's CPU is QEMU's, in percent of one core):
+
+  | four processors              | no nap (`NAPQ=0`)  | nap               |
+  |------------------------------|--------------------|-------------------|
+  | nobody asks: host CPU        | 368                | 108               |
+  | handshakes, one at a time    | 616/s, 1.47 ms     | 588/s, 1.58 ms    |
+  |   host CPU                   | 366                | 174               |
+  | requests, one kept connection| 7,240/s, 0.13 ms   | 5,707/s, 0.18 ms  |
+  | handshakes, 64 at a time     | 3,039/s            | 2,936/s           |
+  | requests, 64 kept connections| 36,800/s           | 36,200/s          |
+  | plain connections, 64        | 19,300/s           | 19,400/s          |
+
+  (The times are medians, connect to last byte. One processor: host CPU 100 and 45 with
+  nobody asking; 670 and 655 handshakes a second one at a time, 8,950 and 8,260 requests;
+  under load the same. Two runs of the loaded rows differ by 5%. The 108 is QEMU's price
+  for 26,000 wakes a second on each processor, not the guest's work: a turn that naps is
+  some hundred instructions.) What a nap costs is what it is: a frame waits up to 38 us
+  for the first processor to look at the card, and up to 38 more in another's ring: 50 us
+  a request here. `make test`, `smoke.py`, k15's `sitecheck.py`, `abuse.py`, `hellofuzz.py`,
+  `load.py`, `acktest.py` and `rtttest.py` pass with it, on 1 and 4 processors.
 - **Runs on Hetzner Cloud ARM64 servers** (`PLAT=hz`): a CAX is QEMU's virt under KVM on
   Neoverse-N1 cores, entered at EL1 by kexec from its Debian (`tools/hz.sh`). On a CAX21
   (4 cores, 2026-12-08), asked by two x86 servers in the same location (`tools/hzload.sh`;
@@ -137,10 +169,41 @@ The whole account, with its numbers and dates.
   migration). `python3 tools/lpicheck.py`: with QEMU's ITS (TCG) and test/lpion.s as that
   Linux, and no fault without an ITS or with a GIC of version 2. KVM's ITS takes the same
   writes by its source: not yet seen there.
-- **Size:** Pi image 11,204 bytes of code + 1,156 of data (+ the site; the data has the
-  descriptor and the chain) with an address of its own; 11,704 + 1,200 as it asks for one;
-  12,248 + 1,208 with IPv6 too (virt, which has TSO: 11,304 + 1,032, 11,804 + 1,084,
-  12,392 + 1,088; with `CRYPTO=1`: 10,896 + 1,016, 11,396 + 1,068, 11,984 + 1,072; hz,
+- **Says what it is doing, where asked to** (`make MON=1`, the variant `-mon`; mon.s;
+  2026-12-18): the first processor makes eleven numbers anew once a second, and `respond`
+  writes them in hex over the end of what port 80 says to everyone, into a line of zeros
+  that k15's `pack.py` leaves there (`MON=1` goes with `P80=redirect`: the redirect gets a
+  body, `k15 ` and 128 digits; `mkimage.py` refuses an image without it for such a system,
+  and `verifytest.py` has the two cases): processors that take frames, seconds since the
+  last reset, a Pi's temperature and what its firmware says of throttling (too little
+  voltage, the clock capped, throttled, now and since the start), each processor's naps
+  (how busy it is: an idle one naps 26,367 times a second), handshakes, requests answered,
+  frames lost to a full ring. `tools/mon.py HOST` prints them, and rates between two looks.
+  No packet has a part in it but by being counted; nothing of a request is in the
+  answer, it is the same for everyone, and it is not sealed, so a resend may differ. What
+  it gives away, to whoever reaches port 80: how busy the site is. The firmware is asked
+  without waiting: a second takes the answer to the question of the second before
+  (mailbox tags 0x00030006 and 0x00030046, one message of 48 bytes in the card's block).
+  336 bytes on a Pi (232 on virt, which asks no firmware); the plain systems are the same
+  bytes as without it, hz's too. SYSID says the variant in the upper half of its first
+  word (`VMORE`), which k15's `mkimage.py` now reads. In QEMU: the numbers over port 80 on
+  4 processors (1,764 handshakes a second shown while `bench.c` counted 1,778; an idle
+  processor reads 30% busy there, QEMU's naps being longer than 38 us), and `test_mon` in
+  the Pi's test image, where the mailbox is RAM and the test is the firmware.
+  k15-studio does not make such images yet.
+- **Both ran on the Pi 4** (2026-12-18; `make PLAT=rpi4 MON=1`, by DHCP, started over the
+  network): it comes up, so the event stream ends a `wfe` in EL2 there; each processor
+  naps 25,200 times a second with nobody asking (`mon.py`: busy 0% on all four), and the
+  firmware says 39.4 C, no throttling, after seven minutes (in the open, no case, a room
+  at home). The same image with `NAPQ=0`, started the same way: 50 to 51 C after seven
+  minutes (48.6 C 14 s after its start): the nap is 11 degrees. `smoke.py` passes against it. The first
+  rates from there (k15's `bench.c` on this network's PC, 8 s): 750 to 990 handshakes a
+  second with 64 at a time (the processors 80 to 94% busy, 42 C after 10 s), 620 one at a
+  time (median 1.19 ms, the processors 12% busy), no frame lost. It does not answer a ping.
+- **Size:** Pi image 11,248 bytes of code + 1,152 of data (+ the site; the data has the
+  descriptor and the chain) with an address of its own; 11,748 + 1,204 as it asks for one;
+  12,292 + 1,212 with IPv6 too (virt, which has TSO: 11,392 + 1,032, 11,892 + 1,084,
+  12,480 + 1,088; with `CRYPTO=1`: 10,984 + 1,016, 11,484 + 1,068, 12,072 + 1,072; hz,
   which has TSO, `CRYPTO` and the EFI entry: 11,620 + 1,020, 12,120 + 1,064, 12,708 + 1,076;
   with `CRYPTO=0`: 12,028 + 1,036, 12,528 + 1,080, 13,116 + 1,092). The descriptor's reads
   cost 72 to 84 bytes of code over what was assembled with the site, and 6 instructions a
@@ -164,30 +227,36 @@ The whole account, with its numbers and dates.
    but Hetzner's card offers none.
 3. DHCP on a real network over days: a renewal has only been seen with dnsmasq in QEMU
    (Hetzner's leases are long).
-4. Speed on the Pi: not measured. A frame is built in cached memory now (`TXF`) and
+4. The `-mon` systems in k15-studio: its Go
+   ports of `pack.py` and `mkimage.py` have nothing of `MON` yet (`release.sh` will say
+   so), and its page could show what `tools/mon.py` prints.
+5. The Pi with and without the nap (`NAPQ=0`) on a USB power meter (its temperature:
+   above). Requests on kept connections and large files from there. If a frame's
+   38 us in another processor's ring matter: `rput` could `sev` (4 bytes; it wakes every
+   processor). A frame is built in cached memory now (`TXF`) and
    copied once into the card's block, the lock held for the copy alone (before: its headers
    were made and its bytes copied and summed there, under the lock; records were sealed in
    cached memory then too).
-5. `PLAT=hz` on a server: none of the following has been seen there, only in QEMU. The
+6. `PLAT=hz` on a server: none of the following has been seen there, only in QEMU. The
    image with `CRYPTO` on a real Neoverse-N1, and what it does to the rates above (sealing
    was the limit). A kexec of the image with the PE header in front (kexec-tools knows an
    Image by its magic alone). The start from the disk under Hetzner's firmware
    (`tools/hz.sh disk`; only AAVMF 2025.11 has taken the header), where `efi`'s `dc cvac`
    and the MMU going off meet real caches for the first time. The LPI writes against KVM's
    ITS.
-6. `PLAT=hz` on another host's ARM servers (Oracle's Ampere A1): never tried. (`cpus`
+7. `PLAT=hz` on another host's ARM servers (Oracle's Ampere A1): never tried. (`cpus`
    asks PSCI for processors 1 to 3 by those numbers, which is KVM's and the Pi's way of
    numbering them; a machine that numbers them otherwise stays at one.)
-7. `PLAT=hz`: of some 70 starts by kexec on 2026-12-08 one never answered: one core busy
+8. `PLAT=hz`: of some 70 starts by kexec on 2026-12-08 one never answered: one core busy
    for two hours and nothing else, and no Debian by itself (so `reset` was not reached, or
    did nothing). Not found again in 52 starts as soon as ssh answered, 40 of them with an
    image that would have said on the host's CPU graph whether it was entered at all and
    whether it waited for the generator (`vdraw` waits without end). Linux's kexec or the
    image: not known. `hz.sh wait` says so after 90 s; a reset and a new deploy.
-8. `PLAT=hz`, known and left for the bytes: `efi` does not look at what GetMemoryMap says
+9. `PLAT=hz`, known and left for the bytes: `efi` does not look at what GetMemoryMap says
    (a map of more than 32 KiB, some 680 entries: it asks again without end) nor whether
    BASE + RAMSZ lies below 1 TiB (all `apstart` maps); the redistributors are taken to be
    0x20000 apart (GICv3 without VLPIS: what KVM shows a guest). test/drv.s's `tgcard` plays
    the card with plain `str`: in order under QEMU on x86, not promised on an ARM host.
-9. `PLAT=hz`: 15 instructions of `_start` and `apstart` could lie in fields of the PE header
+10. `PLAT=hz`: 15 instructions of `_start` and `apstart` could lie in fields of the PE header
    that EDK2 never reads (60 bytes). Left until a real firmware has taken the plain header.

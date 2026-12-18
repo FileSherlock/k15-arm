@@ -62,6 +62,32 @@ cpus:   add x0, x28, #CPUBSS >> 12, lsl #12
 // does what is due, in FR (x25 is the ring's until then: neither `drain` nor `dhask` looks
 // at it). If frames keep coming, a virtio card is told of ours every 32 of them. Never
 // returns.
+// A turn that found nothing to do ends in a `nap` (not hz): the processor stands still, its
+// clock stopped, until something wakes it, 38 us later at most (start.s, `apstart`: on a Pi
+// the counter's event stream ends the `wfe`; in QEMU the EL2 timer's interrupt ends a `wfi`).
+// So a frame waits up to that long in the card, and up to that long again in the ring of
+// another processor; and a processor with nothing to do runs a turn of some hundred
+// instructions 26,000 times a second, in place of all it can run.
+// Not while NAPQ connections or more wait for an ack: `tqrun` looks at one of them a turn,
+// and with a nap in each, 256 take 10 ms to go round (a C_RTO's unit is 16). Nor while
+// the next signatures are to be made (`stock`). (make NAPQ=0: never, to measure against.)
+.ifndef NAPQ
+  .equ NAPQ, 256
+.endif
+.macro nap
+.if VIRT
+        ldr x0, [x28, #CNTDIV]           // 5/64 of a tick: 38 us
+        add x0, x0, x0, lsl #2
+        lsr x0, x0, #6
+        msr cnthp_tval_el2, x0
+        mov w0, #1
+        msr cnthp_ctl_el2, x0            // (on, not masked: its line goes up when the time has come,
+        wfi                              // or is up already)
+        msr cnthp_ctl_el2, xzr           // (and down again)
+.else
+        wfe
+.endif
+.endm
 poll:   ldr w0, [x28, #CPUN]
         cbnz w0, 1f
         bl drain                         // (the first processor's: before every frame it handles)
@@ -82,10 +108,26 @@ poll:   ldr w0, [x28, #CPUN]
         add x25, x28, #FR_OFF            // None: x25 is FR again, and it is time to see who has
         bl tidle                         // waited too long for an ack,
         bl tqrun
+.ifdef MON
+        bl mon                           // (make MON=1: what port 80 shows, once a second)
+.endif
         ldr w0, [x28, #POOLN]            // and to get on with the next signatures if there are
+.if HZ
         cbnz w0, poll                    // none left
         bl stock
         b poll
+.else
+        cbnz w0, 3f                      // none left;
+        bl stock
+        b poll
+3:      ldp w0, w1, [x28, #TQH]          // or, with few who wait (taken out, put in), to rest
+        sub w0, w1, w0
+        cmp w0, #NAPQ
+        b.hs poll
+        count 0, w0
+        nap
+        b poll
+.endif
 
 // apgo: where another processor goes on (from `apstart`: its MMU is on, x26-x28 are the
 // first processor's). It takes the next number, in one step (no two get the same; and no
@@ -172,7 +214,13 @@ rest:   wfi
         b.hi .Lrp2\@
         add w5, w5, #1
         stlr w5, [x0]                    // (see above: the frame is all there before this)
+.ifdef MON
+        b .Lrp4\@
+.Lrp3\@: count 3, w5                    // (make MON=1: one more frame lost)
+.Lrp4\@:
+.else
 .Lrp3\@:
+.endif
 .endm
 
 // bdrain: `drain`, from the middle of what takes long (the X25519 ladder, a nonce of

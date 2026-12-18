@@ -58,6 +58,13 @@
 - Runs in EL2 throughout, interrupts masked, polling only. A fault's vector is `_start`
   itself (`VBAR_EL2 + 0`, SP_EL0 selected), which resets when it finds the MMU on: the
   watchdog (`PM_BASE`; PSCI on `PLAT=virt`).
+- A turn of `poll` with nothing to do ends in a `nap` (poll.s; not hz), 38 us at most. The
+  Pi: `wfe`, ended by the counter's event stream (`CNTHCTL_EL2` = 0xa7 in `apstart`:
+  EVNTEN, EVNTI = 10, every 2048 counts of 54 MHz). virt: QEMU has no event stream and its
+  `wfe` goes on at once, so `wfi` until the EL2 timer's interrupt (`CNTHP`, 26), which is
+  never taken (masked) but must reach the processor: `apstart` turns on the GICv2's
+  distributor, that interrupt and the processor's interface (`GICD`, `GICC`). The timer
+  is turned off after each nap, which takes its line down again.
 - W^X via 2 MiB L2 blocks (`start.s`): move `.rodata` up to a 2 MiB boundary, zero
   everything in the first 2 MiB outside `.text`, then MMU + `SCTLR_EL2.WXN`. Blocks from
   BASE: code | data | four BSS (`x28`: one a processor) | the card's packet buffers (not
@@ -70,6 +77,13 @@
   `NCPU`), a BSS that is a copy of the first's, its S-box, its ring and timer queue.
   Frames go to the largest power of two of them (`NCPUM`); one that gets none rests (`wfi`).
 - Clock: `CNTPCT_EL0` / (`CNTFRQ_EL0 >> 11`) = 1/2048 s ticks.
+- `MON=1` (`mon.s`): `count` (os.s) adds to four dwords of a processor's own (`MONC`: naps,
+  handshakes, requests, frames lost); `mon`, in the first processor's idle turn, once a
+  second, copies and sums them into `MONV` (x26, from `NCPUA` on: `MONW` dwords), and on a
+  Pi takes the firmware's last answer and asks again (the property channel, as `nicinit`
+  does for the MAC; the message at the card's block + 1 MiB). `respond` (seg.s) writes
+  `MONV` in hex over the last 8 `MONW` bytes before port 80's answer's last byte: the
+  image has a line of 128 zeros there (`MONPAD`; k15's `pack.py`, checked by `mkimage.py`).
 - RNG: `RNG200` (`RNDR` on `PLAT=virt`), stuck-draw comparison against `RLAST`.
 - Crypto (constant-time, no secret-dependent branch or memory index):
   - AES-128: the S-box is computed at boot (`sboxinit`) into `v16-v31`, looked up with `tbl`/`tbx`

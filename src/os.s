@@ -33,11 +33,11 @@
 .include "plat.inc"
 
 // TESTOPTS: 1 if this is a system for tests: TEST=1, or any of the options a test says
-// (make CAP=, TSHARE=, IDLE=, RACE=, BIGSH=, KEYLIFE=, WIN=, DHMAX=, LIFE=: said here, before
+// (make CAP=, TSHARE=, IDLE=, RACE=, BIGSH=, KEYLIFE=, WIN=, DHMAX=, LIFE=, NAPQ=: said here, before
 // the options below get their defaults). SYSID says so (VFLAGS bit 6), and no system
 // k15-studio ships may (make systems; k15's tools/mkimage.py shipped).
 .set TESTOPTS, TEST
-.irp o, CAP, TSHARE, IDLE, RACE, BIGSH, KEYLIFE, WIN, DHMAX, LIFE
+.irp o, CAP, TSHARE, IDLE, RACE, BIGSH, KEYLIFE, WIN, DHMAX, LIFE, NAPQ
   .ifdef \o
     .set TESTOPTS, 1
   .endif
@@ -111,6 +111,23 @@
 .equ NCPU,    0x2c              // dword: other processors that have taken a number (`apgo`)
 .equ NCPUM,   0x30              // dword: processors that take frames - 1 (`cpus`; a mask: `rput`)
 .equ NCPUA,   0x34              // dword: processors that take frames (behind NCPUM; 0: not counted yet)
+// make MON=1 (mon.s): what port 80 shows of the machine, MONW dwords from NCPUA on, which is
+// the first of them: `respond` writes them as they lie, eight hex digits each, over the
+// end of its answer. The first processor makes them anew once a second (`mon`).
+.equ MONV,    NCPUA             // MONW dwords: processors that take frames,
+.equ M_UP,    0x38              //   seconds since the counter began (the machine's last reset),
+.equ M_TEMP,  0x3c              //   a Pi: the firmware's temperature, in 1/1000 degrees (0: not said),
+.equ M_THR,   0x40              //   and what it says of throttling (bit 0 too little voltage, 1 the clock
+                                //   capped, 2 throttled, 3 the soft limit: now; bits 16 to 19: since the start),
+.equ M_NAP,   0x44              //   each processor's naps (MAXCPU dwords: MONC as it was that second),
+.equ M_HS,    0x54              //   handshakes, requests answered (all processors'),
+.equ M_REQ,   0x58
+.equ M_LOST,  0x5c              //   frames lost to a full ring
+.equ MONW,    (M_LOST + 4 - MONV) / 4
+.equ MONPAD,  128               // so many digits has the line they go into (k15's tools/pack.py: MON)
+.if MONW * 8 > MONPAD || M_NAP + 4 * MAXCPU != M_HS
+  .error "what port 80 shows: more than its line has room for, or the naps are not MAXCPU dwords"
+.endif
 
 // --- Per-processor BSS offsets (relative to x28) ---
 // Scalars at 0x00..0xff: single-instruction ldrb/ldrh/ldr/ldp/stp off x28.
@@ -210,6 +227,8 @@
 .endif                          //       bits of a frame's 13th byte that say which it is (`nicinit`;
 .endif                          //       an image without IPv6: not 0: it cuts)
 .equ DBG,      0x0e80           // 32B:  optional debug counters
+.equ MONC,     0x0ea0           // 16B:  make MON=1: this processor's naps, handshakes, requests answered,
+                                //       frames lost to a full ring (`count`; `mon` adds them up)
 .equ ZERO,     0x0ee0           // 32B:  zeros, never written: the last 16 a round key of 0 (`aess`)
 .ifdef CRYPTO                   // (make CRYPTO=1: `aesr` wants its keys to begin 16 bytes below a multiple of 256.
 .equ HKS,      0x05f0           // They lie where GX, RK and GT are without it: the three it has no use for.)
@@ -456,6 +475,8 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
 // system this is, so that it makes an image only of what it knows, and with what this
 // variant needs (an IPv4 address, or none: DHCP; an IPv6 address, or none). VFLAGS: bit 0
 // OURIP, 1 OURIP6, 2 HZ, 3 VIRT, 4 CRYPTO, 5 TSO, 6 a system for tests (TESTOPTS), 7 DEBUG.
+// VMORE, the upper half of the word that says where robase is (which is below 4096): bit 0
+// MON, whose image has room for the numbers at the end of what port 80 says.
 .set VFLAGS, (HZ << 2) | (VIRT << 3) | (TESTOPTS << 6)
 .ifdef OURIP
   .set VFLAGS, VFLAGS | 1
@@ -472,10 +493,15 @@ GTAB:   gw 0x0004, 3                    // SYS_PORT_CTRL: PORT_MODE_EXT_GPHY
 .ifdef DEBUG
   .set VFLAGS, VFLAGS | 128
 .endif
+.set VMORE, 0
+.ifdef MON
+  .set VMORE, 1
+.endif
         .fill (robase - .) & 7, 1, 0    // (robase is 8-aligned: link.ld)
 SYSID:  .ascii "k15a"
         .byte DVER, VFLAGS, ETAG_AT, ETAG_LEN
-        .word DESC - robase, RAMSZ      // (where robase is: the system's length less this)
+        .hword DESC - robase, VMORE     // (where robase is: the system's length less this)
+        .word RAMSZ
 // DESC: the system ends here (link.ld: `sysend`), and the image's own part begins: the
 // descriptor (os.s above: D_...), the key, EncryptedExtensions and Certificate as they are
 // sent (EECERT), the site (SITE: D_SITE_OFF). k15's tools/mkimage.py puts them there.
@@ -531,6 +557,16 @@ DESC:
         tst w20, #31
 .endm
 
+// count n (make MON=1; nothing otherwise): one more of this processor's count n (MONC: 0 naps,
+// 1 handshakes, 2 requests answered, 3 frames lost). Clobbers \r.
+.macro count n, r=w16
+.ifdef MON
+        ldr \r, [x28, #MONC + 4 * \n]
+        add \r, \r, #1
+        str \r, [x28, #MONC + 4 * \n]
+.endif
+.endm
+
 // --- Subsystems (.text: instructions only) ---
 .ifdef DEBUG
 .include "debug.s"              // (make DEBUG=1: `dbg`, `dbgx`; nothing of it in other builds)
@@ -557,6 +593,9 @@ DESC:
 .include "send.s"
 .include "request.s"
 .include "timer.s"
+.ifdef MON
+.include "mon.s"                // (make MON=1: what port 80 shows of the machine)
+.endif
 .include "conn.s"
 .include "seg.s"
 .include "dhcp.s"

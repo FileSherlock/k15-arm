@@ -63,6 +63,27 @@ apstart:
         msr vbar_el2, x10
         mov x1, #0x33ff
         msr cptr_el2, x1                 // no trap for FP/SIMD
+        // What ends a processor's `nap` (poll.s). A Pi: the event stream of the counter's
+        // bit 10, which makes a `wfe` return 38 us later at most (54 MHz: every 2048 counts;
+        // and bits 0 and 1, which keep the timers EL1's too, as if that mattered).
+        // QEMU has no event stream, and its `wfe` does not wait: there it is the EL2
+        // timer's interrupt (26: a level, which is up while the timer says so), which has
+        // to get as far as the processor to end a `wfi`, masked as it is: the distributor
+        // passes it on, this processor's interface lets every priority through.
+.if VIRT
+        mov x1, #GICD
+        mov w2, #1
+        str w2, [x1]                     // GICD_CTLR
+        lsl w3, w2, #26
+        str w3, [x1, #0x100]             // GICD_ISENABLER0 (each processor has its own)
+        add x1, x1, #GICC - GICD
+        str w2, [x1]                     // GICC_CTLR
+        mov w3, #0xff
+        str w3, [x1, #4]                 // GICC_PMR
+.else
+        mov x1, #0xa7                    // EVNTI = 10 | EVNTEN | EL1PCEN | EL1PCTEN
+        msr cnthctl_el2, x1
+.endif
         and x9, x10, #-0x200000          // x9 = BASE
         // The BSS: the first processor's is the next block behind the data (BSSOFF from
         // BASE), and the data's last qword is ROLAST from robase: the descriptor's first

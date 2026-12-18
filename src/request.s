@@ -154,6 +154,7 @@ pick:   ldr w14, [x27, #DESC - robase + D_AT_OFF]
         b.hs 8f                          // (cs: not yet)
         add w6, w15, w8                  // The new one's records are numbered on from its,
         stp w6, w5, [x24, #C_SR]         // and it begins where we are (C_RS)
+        count 2, w7
         strh w19, [x24, #C_AS]
         bic w7, w10, #F_DUP3
         strb w7, [x24, #C_FLG]

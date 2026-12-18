@@ -3504,7 +3504,10 @@ def test_genet():
     x20-x22 as they were. The last one's block is where a real start has it, and a frame
     after it, with x26 as that start has it, is in the buffer `nicinit`'s descriptor names.
     And in genet.s no access wider than a word, nor a pair, but those to memory named here
-    (the card's block, the BSS): the card takes a word at a time, which RAM does not show."""
+    (the card's block, the BSS): the card takes a word at a time, which RAM does not show.
+    Nor does QEMU show what a `wfe` waits for (there it goes on at once): on a Pi it is the
+    counter's event stream, so CNTHCTL_EL2 is written, with EVNTEN, before the image's first
+    `wfe` (start.s; `poll`'s nap is one, poll.s): without it a Pi would sleep through every frame."""
     r, bad, checks = Run(), 0, []
     def fail(what):
         nonlocal bad
@@ -3517,6 +3520,12 @@ def test_genet():
         code = re.sub(r"^\s*\w*:", "", line.split("//")[0]).strip()
         if wide.match(code) and code not in ram:
             fail(f"genet.s:{n}: {code}: the card takes a word at a time (or name the memory here)")
+    code = open(build + "/kernel8.img", "rb").read()[:sym("robase") - sym("_start") & -4]
+    code = struct.unpack(f"<{len(code) // 4}I", code)
+    WFE, MSR = 0xd503205f, 0xd51ce101                            # (msr cnthctl_el2, x1; before it: movz x1, #...)
+    on = [i for i in range(1, len(code)) if code[i] == MSR and code[i - 1] & 0xffe0009f == 0xd2800081]
+    if WFE not in code or not on or on[0] > code.index(WFE):
+        fail("a `wfe` in the Pi's image, and no event stream (CNTHCTL_EL2.EVNTEN) before it to end it")
     G = sym("GENET")
     RD, TD = G + sym("RDMA"), G + sym("TDMA")
     RP, RC = RD + sym("DMA_PROD_INDEX_R"), RD + sym("DMA_CONS_INDEX_R")
@@ -3868,6 +3877,77 @@ def test_genet():
         fail("the test's own: of %s only %s" % (want, seen))
     return bad
 test_genet.need = "gtab"
+
+def test_mon():
+    """What port 80 shows of the machine (make MON=1: mon.s, `respond`, the numbers at MONV).
+    `mon`, on the first processor, takes every processor's counts as they are (four here:
+    each one's naps, the sums of their handshakes and of their requests, its own lost
+    frames), once in a second, and not again within it. In the Pi's image it takes the
+    temperature and the throttling from the firmware's answer to the question before and
+    asks again (the mailbox and the message are RAM here, and this is the firmware): two
+    tags in 48 bytes, and where they lie, as the firmware sees memory, on channel 8; from
+    an empty mailbox it takes nothing, into a full one it asks nothing. `respond` then
+    writes port 80's answer as the image has it, the numbers in hex over the end of its
+    last line, touches nothing around it, and says where the answer ends."""
+    r, bad = Run(), 0
+    def fail(what):
+        nonlocal bad
+        bad += 1; print("FAIL mon:", what)
+    W, MV, pi = sym("MONW"), SHR + sym("MONV"), not sym("VIRT")
+    UP, MSG, MB = SHR + sym("M_UP"), BSS + 0x900000, sym("MBOX") if pi else 0
+    seen = lambda at, n: r.call("clock", dump=(at, n))           # (`clock` changes nothing we look at)
+    for i in range(4):
+        poke(r, BSS + i * sym("CPUBSS") + sym("MONC"), struct.pack("<4I", 1000 * i + 1, 100 * i + 2, 10 * i + 3, 7 + i))
+    poke(r, SHR + sym("NCPU"), struct.pack("<3I", 3, 3, 4))      # NCPU, NCPUM, NCPUA
+    poke(r, UP, b"\xff" * 4)                                     # (another second than this one)
+    question = struct.pack("<12I", 48, 0, 0x30006, 8, 0, 0, 0, 0x30046, 4, 0, 0, 0)
+    answer = lambda t, f: struct.pack("<12I", 48, 1 << 31, 0x30006, 8, 1 << 31 | 8, 0, t, 0x30046, 4, 1 << 31 | 4, f, 0)
+    told = struct.pack("<I", (MSG | 0xc0000008) & 0xffffffff)
+    if pi: poke(r, MSG, answer(48312, 0x50005))                  # (the mailbox's status is 0: an answer, and room)
+    first = r.call("mon", dump=(MV, 4 * W))
+    if pi:
+        asked = [(seen(MSG, 48), question), (seen(MB + 0x20, 4), told)]
+        poke(r, MB + 0x20, bytes(4))
+        poke(r, MSG, answer(99999, 0xf000f))
+    poke(r, BSS + sym("MONC"), struct.pack("<4I", 9, 9, 9, 9))
+    again = r.call("mon", dump=(MV, 4 * W))                      # within the same second: nothing
+    if pi:
+        asked.append((seen(MB + 0x20, 4), bytes(4)))
+        poke(r, UP, b"\xff" * 4)
+        poke(r, MB + 0x18, struct.pack("<I", 1 << 30))           # the next second, the mailbox empty:
+        empty = r.call("mon", dump=(MV, 4 * W))                  # nothing taken, and it asks
+        asked += [(seen(MSG, 48), question), (seen(MB + 0x20, 4), told)]
+        poke(r, MB + 0x20, bytes(4))
+        poke(r, UP, b"\xff" * 4)
+        poke(r, MSG, answer(51000, 2))
+        poke(r, MB + 0x18, struct.pack("<I", 1 << 31))           # and the next, full: taken, not asked
+        full = r.call("mon", dump=(MV, 4 * W))
+        asked.append((seen(MB + 0x20, 4), bytes(4)))
+    page = open(build + "/page80.bin", "rb").read()
+    now = seen(MV, 4 * W)
+    buf = r.data(b"\xa5" * (len(page) + 32))
+    said = r.call("respond", buf + 16, dump=(buf, len(page) + 32))
+    bad += r.run()
+    v = lambda c: struct.unpack("<%dI" % W, r.res[c][2])
+    sums = (1, 1001, 2001, 3001, 2 + 102 + 202 + 302, 3 + 13 + 23 + 33, 7)
+    want = (4, 0) + ((48312, 0x50005) if pi else (0, 0)) + sums
+    if v(first) != want: fail("the numbers %s, not %s" % (v(first), want))
+    if v(again) != want: fail("made anew within the second: %s" % (v(again),))
+    if pi:
+        sums = (9,) + sums[1:4] + (9 + 102 + 202 + 302, 9 + 13 + 23 + 33, 9)
+        if v(empty) != (4, 0, 48312, 0x50005) + sums: fail("an empty mailbox, and the numbers are %s" % (v(empty),))
+        if v(full) != (4, 0, 51000, 2) + sums: fail("a full mailbox, and the numbers are %s" % (v(full),))
+        for (c, w), what in zip(asked, ("the question", "where it is said to lie", "a question within the second",
+                                        "the question behind an empty mailbox", "where it lies, then",
+                                        "a question into a full mailbox")):
+            if r.res[c][2] != w: fail("%s: %s, not %s" % (what, r.res[c][2].hex(), w.hex()))
+    if not page.endswith(mkimage.MONLINE): fail("the image's answer on port 80 has no line for the numbers")
+    digits = "".join("%08x" % x for x in v(now)).encode()
+    want = b"\xa5" * 16 + page[:-1 - len(digits)] + digits + b"\n" + b"\xa5" * 16
+    if r.res[said][2] != want: fail("port 80 says\n  %r, not\n  %r" % (r.res[said][2][-150:], want[-150:]))
+    if r.res[said][0] != buf + 16 + len(page): fail("`respond` ends at %x, not %x" % (r.res[said][0], buf + 16 + len(page)))
+    return bad
+test_mon.need = "mon"
 
 if __name__ == "__main__":
     which = sys.argv[2:] or [n[5:] for n in list(globals()) if n.startswith("test_")]

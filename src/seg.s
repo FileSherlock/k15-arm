@@ -10,6 +10,12 @@
 // go instead: the descriptor's P80_OFF, P80_LEN, never 0), to x0, which moves on by
 // P80_LEN. Clobbers x15-x17 and the flags; x1-x14 are kept (`tcp` counts on x1 and x2
 // around it).
+// make MON=1: the answer ends with a line of zeros (k15's tools/pack.py; mkimage.py sees
+// that it does, in an image for such a system), and over the last 8 MONW of them, in front
+// of the line's end, go the numbers at MONV as they are, in hex (os.s; `mon` makes them).
+// They are the same for everyone who asks, and nothing of them is a client's or a secret.
+// An answer sent again may say other numbers than the first time: port 80's bytes are
+// sealed by nothing.
 respond:
         site x16
         ldr w17, [x27, #DESC - robase + D_P80_OFF]
@@ -19,6 +25,25 @@ respond:
         strb w15, [x0], #1
         subs w17, w17, #1
         b.ne 1b
+.ifdef MON
+        add x16, x26, #MONV + 4 * MONW   // from the last number's last digit backwards
+        sub x0, x0, #1
+2:      ldr w17, [x16, #-4]!
+        orr x17, x17, #1 << 32           // (a bit above its eight digits: 1 is left when they are done)
+3:      and w15, w17, #15
+        cmp w15, #10
+        add w15, w15, #'0'
+        b.lo 4f
+        add w15, w15, #'a' - '0' - 10
+4:      strb w15, [x0, #-1]!
+        lsr x17, x17, #4
+        cmp x17, #1
+        b.ne 3b
+        add x15, x26, #MONV
+        cmp x16, x15
+        b.ne 2b
+        add x0, x0, #8 * MONW + 1
+.endif
         ret
 
 // oohold: keep the segment in hand (x2 bytes at x1, sequence number P_SEQ, FIN or not)

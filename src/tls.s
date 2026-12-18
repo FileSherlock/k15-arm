@@ -280,6 +280,7 @@ hrrmsg: mov x29, x30
         bl copy
         mov w4, #1                       // (C_ST was 0: its handshake is done)
         str w4, [x24, #C_ST]
+        count 1, w4
         // The flight: the message at x21 (a ServerHello or a HelloRetryRequest: its fourth
         // byte is its length without the first four, as a session id is 32 bytes at most), in
         // a record: 16 03 03 00 and its length.

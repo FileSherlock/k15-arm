@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -110,13 +111,19 @@ def form(coding):
 
 
 def port80():
-    """port 80 says what it was packed to say"""
+    """port 80 says what it was packed to say (an image made with MON=1: and its numbers, where the zeros for them are)"""
     raw = read("page80.bin")
     cut = raw.index(b"\r\n\r\n") + 4
     with closing(http.client.HTTPConnection(HOST, int(PORT80), timeout=T)) as conn:
         answer = ask(conn, "GET", "/")
+    zeros = re.search(rb"k15 0{128}\n\Z", raw)
+    said = re.search(rb"[0-9a-f]{128}\n\Z", answer[2]) if zeros else None
+    if said:                                    # (tools/mon.py says which number is which)
+        n = [int(said.group()[40 + 8 * i:48 + 8 * i], 16) for i in range(2)]
+        assert 1 <= n[0] <= 4 and n[1] < 1 << 31, "the machine's numbers: %d processors, up %d s" % tuple(n)
+        answer = answer[:2] + (answer[2][:said.start()] + b"0" * 128 + b"\n",)
     assert answer == head(raw[:cut].decode("latin-1")) + (raw[cut:],), "\n  got  %s\n  want %s" % (answer, raw)
-    return "%d, %d bytes" % (answer[0], len(answer[2]))
+    return "%d, %d bytes%s" % (answer[0], len(answer[2]), said and ", %d processors, up %d s" % tuple(n) or "")
 
 
 def front():

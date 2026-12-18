@@ -26,9 +26,10 @@ ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
 # card is never asked to cut frames into segments, and the image has nothing of that (os.s: TSO); BIGSH=n (tests):
 # a processor has 2^n frames for it to cut (3); KEYLIFE, WIN, DHMAX: see os.s. (Said to make, not found in the
 # environment; $(B)/opts changes when they do, or when PLAT or TEST does: a directory's image is made anew.)
-# LIFE=1 (tests): `setup` notes when we booted. Any of them, or TEST=1, marks the system as one for tests (os.s:
+# LIFE=1 (tests): `setup` notes when we booted. NAPQ=0 (to measure against): no processor ever rests (poll.s).
+# Any of them, or TEST=1, marks the system as one for tests (os.s:
 # VFLAGS), which no system k15-studio ships is; a value said empty is none (`make systems` says them all so).
-OPTVARS := CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX LIFE
+OPTVARS := CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX LIFE NAPQ
 OPTS := $(strip $(foreach v,$(OPTVARS),$(if $(and $(filter command line,$(origin $(v))),$($(v))),--defsym $(v)=$($(v)))))
 # CRYPTO=1: AES, GHASH and SHA-256 by the instructions of ARMv8's Cryptography Extension (aese, the 64-bit pmull,
 # sha256h: src/aesgcm.s, sha.s), and nothing of the S-box and the tables they replace. PLAT=hz has it unless
@@ -47,7 +48,13 @@ endif
 # make systems), by FIXIP=1 and V6=1.
 FIXIP ?= $(if $(IP),1,0)
 V6    ?= $(if $(IP6),1,0)
-OPTS := $(strip $(OPTS) $(if $(filter 1,$(FIXIP)),--defsym OURIP=1) $(if $(filter 1,$(V6)),--defsym OURIP6=1))
+# MON=1: the variant that shows what the machine is doing (src/mon.s): seconds up, a Pi's temperature and
+# throttling, each processor's naps, handshakes, requests, frames lost, in hex at the end of what port 80 says
+# to everyone, in a line k15's tools/pack.py leaves room for there (P80=redirect; mkimage.py sees that it has).
+# tools/mon.py HOST reads them.
+MON   ?= 0
+OPTS := $(strip $(OPTS) $(if $(filter 1,$(FIXIP)),--defsym OURIP=1) $(if $(filter 1,$(V6)),--defsym OURIP6=1) \
+          $(if $(filter 1,$(MON)),--defsym MON=1))
 ASFLAGS += $(OPTS)
 
 all: $(B)/kernel8.img
@@ -81,16 +88,18 @@ $(B)/kernel8.img: $(B)/system.bin $(K15)/tools/mkimage.py $(K15)/tools/made.py $
 	@python3 tools/sizes.py $(X)nm $(B)/os.elf $@ $(if $(V),-v,)
 
 # The systems k15-studio ships: every variant of PLAT=hz and rpi4 (an address of its own or
-# DHCP, IPv6 or none), each in systems/ as PLAT-{dhcp,fixed}[-v6].bin, with SHA256SUMS. Made
+# DHCP, IPv6 or none; the Pi's also with MON=1), each in systems/ as
+# PLAT-{dhcp,fixed}[-v6][-mon].bin, with SHA256SUMS. Made
 # with the defaults alone, whatever the environment or the command line says: TEST=0, CRYPTO
 # as PLAT has it, every option empty (none). Each must say it is that variant and no other,
 # with no option of a test (k15's tools/mkimage.py shipped), before its sum is written.
-SYSTEMS := $(foreach p,hz rpi4,$(p)-dhcp $(p)-dhcp-v6 $(p)-fixed $(p)-fixed-v6)
+SYSTEMS := $(foreach p,hz rpi4,$(p)-dhcp $(p)-dhcp-v6 $(p)-fixed $(p)-fixed-v6) \
+           $(foreach v,dhcp dhcp-v6 fixed fixed-v6,rpi4-$(v)-mon)
 systems:
 	@rm -rf systems; set -e; for s in $(SYSTEMS); do \
-	  p=$${s%%-*}; f=0; v=0; case $$s in *-fixed*) f=1;; esac; case $$s in *-v6) v=1;; esac; \
-	  c=0; case $$p in hz) c=1;; esac; \
-	  $(MAKE) --no-print-directory B=build-sys/$$s PLAT=$$p FIXIP=$$f V6=$$v IP= IP6= TEST=0 CRYPTO=$$c $(OPTVARS:%=%=) system; \
+	  p=$${s%%-*}; f=0; v=0; m=0; case $$s in *-fixed*) f=1;; esac; case $$s in *-v6*) v=1;; esac; \
+	  case $$s in *-mon) m=1;; esac; c=0; case $$p in hz) c=1;; esac; \
+	  $(MAKE) --no-print-directory B=build-sys/$$s PLAT=$$p FIXIP=$$f V6=$$v MON=$$m IP= IP6= TEST=0 CRYPTO=$$c $(OPTVARS:%=%=) system; \
 	  python3 -B $(K15)/tools/mkimage.py shipped $$s build-sys/$$s/system.bin; \
 	  mkdir -p systems; cp build-sys/$$s/system.bin systems/$$s.bin; done
 	@cd systems && sha256sum $(SYSTEMS:%=%.bin) > SHA256SUMS && cat SHA256SUMS && du -cb $(SYSTEMS:%=%.bin) | tail -1
@@ -115,7 +124,7 @@ systems:
 #   headers for every file. COMPRESS=0: no file is also packed compressed.
 CERT ?= cert
 SITE ?= www
-P80  ?= page
+P80  ?= $(if $(filter 1,$(MON)),redirect,page)
 HSTS ?=
 CACHE ?= 600
 HEADERS ?=
@@ -128,7 +137,7 @@ NAME :=
 endif
 endif
 # (they reach the tools by way of the environment, as they are: no shell reads them)
-export CERT NAME SAN P80 HSTS CACHE HEADERS COMPRESS
+export CERT NAME SAN P80 HSTS CACHE HEADERS COMPRESS MON
 
 N    := $(B)/k15
 GEN  := $(addprefix $(N)/,conf.inc gen.inc ec.inc step.inc regs.inc ca.pem name)
@@ -153,7 +162,7 @@ $(B)/names.conf: FORCE
 	@echo '$(NAME) $(SAN)' > $@.$$$$; if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
 $(B)/site.conf: FORCE
 	@mkdir -p $(B)
-	@{ printf '%s\n' '$(SITE)' "$$P80" "$$HSTS" "$$CACHE" "$$HEADERS" "$$COMPRESS"; find $(SITE) -type f -printf '%p %s %T@\n' | sort; } > $@.$$$$; \
+	@{ printf '%s\n' '$(SITE)' "$$P80" "$$HSTS" "$$CACHE" "$$HEADERS" "$$COMPRESS" "$$MON"; find $(SITE) -type f -printf '%p %s %T@\n' | sort; } > $@.$$$$; \
 	 if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
 FORCE:
 
@@ -189,7 +198,7 @@ TESTIP := 10.0.2.15
 NOTSOG := virtio seg send tcp tcpnet ip6
 CRYPTOG := sha setup aes tls send request conn timer tcp tcpnet ip6 ring pair
 test:
-ifneq ($(filter-out genet,$(or $(ARGS),all)),)
+ifneq ($(filter-out genet mon,$(or $(ARGS),all)),)
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
 	python3 -B $(K15)/tools/verifytest.py build-test/system.bin build-test/kernel8.img
 	python3 test/unit.py build-test $(ARGS)
@@ -204,11 +213,12 @@ ifneq ($(filter-out genet,$(or $(ARGS),all)),)
 	@$(MAKE) --no-print-directory B=build-testcx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15 CRYPTO=1
 	python3 test/unit.py build-testcx $(or $(ARGS),$(CRYPTOG))
 endif
-ifneq ($(filter genet,$(or $(ARGS),genet)),)
-	@$(MAKE) --no-print-directory B=build-testg PLAT=rpi4 TEST=1 SITE=test/www IP=$(TESTIP) CRYPTO=0
+ifneq ($(filter genet mon,$(or $(ARGS),genet)),)
+	@$(MAKE) --no-print-directory B=build-testg PLAT=rpi4 TEST=1 SITE=test/www IP=$(TESTIP) CRYPTO=0 MON=0
 	python3 test/unit.py build-testg genet
-	@$(MAKE) --no-print-directory B=build-testgx PLAT=rpi4 TEST=1 SITE=test/www IP= IP6=fd00:15::15 CRYPTO=0
-	python3 test/unit.py build-testgx genet
+	@$(MAKE) --no-print-directory B=build-testgx PLAT=rpi4 TEST=1 SITE=test/www IP= IP6=fd00:15::15 CRYPTO=0 MON=1 P80=redirect
+	python3 -B $(K15)/tools/verifytest.py build-testgx/system.bin build-testgx/kernel8.img
+	python3 test/unit.py build-testgx genet mon
 endif
 
 # Instructions the hot routines take (test/bench.py: QEMU counts them), in the image `make test` makes,

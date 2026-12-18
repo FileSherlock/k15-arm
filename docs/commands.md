@@ -15,8 +15,10 @@
   (`make test` runs it). The same files do it for k15.
   Options: `IP` (none: it asks by DHCP), `IP6`, `NAME`, `SAN`, `SITE`, `P80`, `HSTS`, `CACHE`,
   `HEADERS`, `COMPRESS` (the image's), `FIXIP=1`/`V6=1` (the variant without the addresses,
-  for `make system`), `CRYPTO` (Makefile), `CAP`, `TSHARE`, `IDLE`, `NOTSO`, `BIGSH`, `KEYLIFE`,
-  `WIN`, `DHMAX` (os.s; a build directory's system is made anew when one of them, the
+  for `make system`), `MON=1` (the variant that shows the machine's numbers on port 80, and
+  with it `P80=redirect`; `python3 tools/mon.py HOST[:PORT] [SECONDS]` reads them: the Pi's
+  temperature and throttling, how busy each processor is, handshakes and requests a second), `CRYPTO` (Makefile), `CAP`, `TSHARE`, `IDLE`, `NOTSO`, `BIGSH`, `KEYLIFE`,
+  `WIN`, `DHMAX`, `NAPQ` (`NAPQ=0`: no processor ever rests, to measure against; poll.s) (os.s; a build directory's system is made anew when one of them, the
   variant, `PLAT` or `TEST` changes), `DEBUG=1`
   (`src/debug.s`: `dbg`, `dbgx` on the PL011; a fault prints `!ESR ELR FAR`).
 - **Nothing of a site, certificate, key or address may be assembled into the system.** What
