@@ -110,7 +110,7 @@
 .equ DHX,     0x18              // qword: DHCP transaction id (from `rand`), and behind its four
                                 //        bytes what a message has there: seconds asked, flags
                                 // (0x20: free, a qword)
-.equ RNGL,    0x28              // dword: held while a processor is at the generator all share (`rand`)
+.equ RNGL,    0x28              // dword: held while a processor is at the generator all share (`hrand`)
 .equ NCPU,    0x2c              // dword: other processors that have taken a number (`apgo`)
 .equ NCPUM,   0x30              // dword: processors that take frames - 1 (`cpus`; a mask: `rput`)
 .equ NCPUA,   0x34              // dword: processors that take frames (behind NCPUM; 0: not counted yet)

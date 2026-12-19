@@ -558,9 +558,9 @@ def test_curves():
 
     # --- rand, stock, sign: with a generator (RNDR: -cpu max) ---
     r = Run()
-    buf = r.space(128)
     DRBG = sym("DRBG")                   # (the machine's generator is `hrand` then, and `rand` a processor's own:
-    rn = [r.call("hrand" if DRBG else "rand", buf + 8, 0, n, dump=(buf, 8 * n + 16)) for n in (1, 2, 5, 13)]  # test_aes)
+    bufs = [r.space(128) for n in range(4)]                      # (each its own zeros: `hrand` adds to what is there)
+    rn = [r.call("hrand" if DRBG else "rand", b + 8, 0, n, dump=(b, 8 * n + 16)) for b, n in zip(bufs, (1, 2, 5, 13))]  # test_aes)
     rl = [r.call("tnop", dump=(bss("RLAST"), 8))]
     if DRBG:                             # `seed`: RS = two draws of the machine's; and again with the divisions
         r.call("copy", bss("HKS"), r.data(os.urandom(176)), 176)
@@ -582,7 +582,7 @@ def test_curves():
         sg[-1] += (r.call("tnop", dump=(bss("R_X"), 64)),)
     bad += r.run(cpu="max")
     seen = set()
-    for i, n in zip(rn, (1, 2, 5, 13)):
+    for i, n, buf in zip(rn, (1, 2, 5, 13), bufs):
         x0, fl, b = r.res[i]
         words = struct.unpack("<%dQ" % (n + 2), b)
         if x0 != buf + 8 + 8 * n or words[0] or words[-1] or len(set(words[1:-1]) | seen) != len(seen) + n or 0 in words[1:-1]:
@@ -597,11 +597,11 @@ def test_curves():
         a, al, b, bl, c, cl = (r.res[i][2] for i in sd)          # after `seed`, before the divisions, after them
         new = lambda rs, rl: rs[8:] == rl and rs[:8] != rs[8:] and 0 not in struct.unpack("<2Q", rs)
         if r.res[sd[0]][0] != bss("RS") + 16 or not new(a, al) or al == le(last, 8):
-            bad += 1
+            bad += 1                     # (RS was zeros: what is added to it is what it is)
             print("FAIL seed", a.hex(), al.hex())
-        if bl != al or b == a or not new(c, cl) or cl == al or c[:8] in (a[:8], a[8:]):
+        if bl != al or b == a or not new(bytes(p ^ q for p, q in zip(b, c)), cl) or cl == al:
             bad += 1                     # (64 nonces took nothing of the machine's, and moved RS on;
-            print("FAIL stock: RS", a.hex(), b.hex(), c.hex())    # the divisions end with RS made anew)
+            print("FAIL stock: RS", a.hex(), b.hex(), c.hex())    # the divisions end with two draws added to RS)
     pub, rs, first, made = key.public_key(), set(), set(), set()
     stock = r.res[pool][2]
     for j in range(64):                  # the stock, as the first 64 signatures find it: X, 1 / Z, R^2 / k
@@ -3134,6 +3134,7 @@ def test_dhcp():
     r, mac, FR, cases, rnd = Run(), os.urandom(6), bss("FR_OFF"), [], random.Random(os.urandom(8))
     table_setup(r)                               # (CNTDIV: `clock`)
     poke(r, bss("MAC"), mac + b"\xa5\x5a")
+    if sym("DRBG"): poke(r, bss("HKS"), os.urandom(176))        # (`rand`'s key, which `secrets` makes: zeros give few numbers)
     A, A2, ip4 = bytes([10, 0, 2, 77]), bytes([10, 0, 2, 99]), lambda b: int.from_bytes(b, "little")
     def state(**k):                              # asking for any address, for the first time
         st = dict(MYIP=0, DHA=0, DHB=1, DHT=rnd.getrandbits(32), DHX=os.urandom(8))

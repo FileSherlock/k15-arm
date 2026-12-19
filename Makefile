@@ -204,7 +204,7 @@ ifneq ($(filter-out genet mon,$(or $(ARGS),all)),)
 	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) DRBG=1
 	python3 -B $(K15)/tools/verifytest.py build-test/system.bin build-test/kernel8.img
 	python3 test/unit.py build-test $(ARGS)
-	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15
+	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15 DRBG=1
 	python3 test/unit.py build-testx $(ARGS)
 	@$(MAKE) --no-print-directory B=build-testn PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) NOTSO=1
 	python3 test/unit.py build-testn $(or $(ARGS),$(NOTSOG))

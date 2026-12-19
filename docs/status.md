@@ -232,13 +232,13 @@ The whole account, with its numbers and dates.
   the processors' work. A handshake took 768 bits straight from the RNG200, which makes
   87 kB a second (`dd` of /dev/hwrng on this Pi) for all four processors: 900 handshakes
   at most. Now each processor has a generator of its own (`rand`, `seed`, curves.s; `DRBG`:
-  64 bytes, the Pi only): 2,450 a second. And the firmware lowers the clock a minute after
+  72 bytes, the Pi only): 2,450 a second. And the firmware lowers the clock a minute after
   the start, to about a third (3,250 to 4,100 in that first minute), unless config.txt
   says `force_turbo=1`; with it and `arm_boost=1`, Linux's 1.8 GHz, the column above. No
   errors or timeouts in any row, `smoke.py` passes. `tools/graph.py` draws docs/pi4.png.
-- **Size:** Pi image 11,368 bytes of code + 1,152 of data (+ the site; the data has the
-  descriptor and the chain) with an address of its own; 11,868 + 1,204 as it asks for one;
-  12,412 + 1,212 with IPv6 too (virt, which has TSO: 11,392 + 1,032, 11,892 + 1,084,
+- **Size:** Pi image 11,376 bytes of code + 1,152 of data (+ the site; the data has the
+  descriptor and the chain) with an address of its own; 11,876 + 1,204 as it asks for one;
+  12,420 + 1,212 with IPv6 too (virt, which has TSO: 11,392 + 1,032, 11,892 + 1,084,
   12,480 + 1,088; with `CRYPTO=1`: 10,984 + 1,016, 11,484 + 1,068, 12,072 + 1,072; hz,
   which has TSO, `CRYPTO` and the EFI entry: 11,620 + 1,020, 12,120 + 1,064, 12,708 + 1,076;
   with `CRYPTO=0`: 12,028 + 1,036, 12,528 + 1,080, 13,116 + 1,092). The descriptor's reads

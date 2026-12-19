@@ -32,8 +32,8 @@ instructions a request; a handshake, a segment and a frame take what they took.)
 bytes of code and 16 of data less than software crypto (`make PLAT=hz CRYPTO=0`:
 12,028 + 1,036, 12,528 + 1,080, 13,116 + 1,092).
 
-An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,368 + 1,152, 11,868 + 1,204,
-12,412 + 1,212) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
+An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,376 + 1,152, 11,876 + 1,204,
+12,420 + 1,212) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
 extensions, `GENET` v5 Ethernet without TSO); its driver is unit-tested against RAM-backed
 registers in `make test`, and the image has run on a Pi 4 Model B (DHCP or an address built
 in, four cores, the site over TLS 1.3), where it makes four times the new TLS connections

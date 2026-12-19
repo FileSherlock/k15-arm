@@ -153,7 +153,7 @@ secrets:
 .endif
         add x19, x28, #SLOTS + 128 + S_Z
         add x0, x19, #S_EH - S_Z
-        bl sha256                        // S_EH = SHA-256("") (x2 = 0: `rand` leaves it so)
+        bl sha256                        // S_EH = SHA-256("") (x2 = 0: `hrand` leaves it so)
         mov x1, x19
         bl hm32                          // S_ES = HMAC(0, 0): the early secret of no PSK
         add x1, x27, #L_DER - robase

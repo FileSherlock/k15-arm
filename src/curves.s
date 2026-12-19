@@ -156,13 +156,17 @@ sign:   mov x16, x30
 // Without DRBG that is `hrand` itself. With it (a Pi, whose RNG200 makes some hundred
 // thousand bits a second: at 768 a handshake, and one generator for four processors, it was
 // what set the rate; make DRBG=0 to measure against, DRBG=1 on virt for the tests) it is
-// this processor's own generator: 128 bits (RS) that `seed` takes from the machine's, when
+// this processor's own generator: 128 bits (RS) into which `seed` mixes the machine's, when
 // the processor starts and with every NPOOL nonces after (`stock`), so a machine whose
 // generator gets stuck still ends. A draw is the low half of AES(RS) under `prf`'s key, which
 // is the machine's bits too and nobody's to see; then RS = RS ^ AES(RS), which has no way
-// back: who reads RS later learns nothing of the draws before. Clobbers x4-x6, x9, v0-v7.
+// back: who reads RS later learns nothing of the draws before. (But for a draw that was
+// told, the ServerHello's random: that one gives half of the RS before it, and the rest is
+// 2^64 tries. So what is told is drawn after what is not: `handshake` draws E first.)
+// Clobbers x4-x6, x9, v0-v7. With DRBG `hrand` adds its bits to what is at x0 (the BSS's
+// zeros, or RS), and does not put them there.
 .if DRBG
-// seed: RS = 128 bits of the machine's generator. Clobbers x0, x4-x6; x2 = 0 after.
+// seed: RS = RS ^ 128 bits of the machine's generator. Clobbers x0, x4-x6; x2 = 0 after.
 seed:   add x0, x28, #RS
         mov x2, #2
 .else
@@ -196,6 +200,10 @@ hrand:
         cmp x4, x5
         b.eq reset
         str x4, [x28, #RLAST]
+.if DRBG
+        ldr x5, [x0]                     // (added to what is there: zeros, or RS as it is: a
+        eor x4, x4, x5                   // generator that has got worse takes nothing away)
+.endif
         str x4, [x0], #8
         subs x2, x2, #1
         b.ne hrand
