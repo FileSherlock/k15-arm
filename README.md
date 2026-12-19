@@ -4,7 +4,7 @@
 ported to AArch64: hand-written assembly for TCP, TLS 1.3 (X25519, ECDSA P-256,
 AES-128-GCM) and a static site, in about 12 KB.
 
-![k15 next to nginx on the same Raspberry Pi 4: 6,400 against 1,550 new TLS 1.3 connections a second, 243,700 against 44,500 requests a second on kept connections](docs/pi4.png)
+![k15 next to nginx on the same Raspberry Pi 4: 5,700 against 1,550 new TLS 1.3 connections a second, 208,900 against 44,500 requests a second on kept connections](docs/pi4.png)
 
 Targets AArch64 virtual machines (`PLAT=virt`, the default: QEMU `-M virt` with virtio-net)
 and ARM64 cloud servers (`PLAT=hz`: Hetzner Cloud CAX, QEMU's virt under KVM on Neoverse-N1
@@ -36,8 +36,9 @@ An optional `PLAT=rpi4` target (`build/kernel8.img`: 11,376 + 1,152, 11,876 + 1,
 12,420 + 1,212) builds for the Raspberry Pi 4 (BCM2711, Cortex-A72 without crypto
 extensions, `GENET` v5 Ethernet without TSO); its driver is unit-tested against RAM-backed
 registers in `make test`, and the image has run on a Pi 4 Model B (DHCP or an address built
-in, four cores, the site over TLS 1.3), where it makes four times the new TLS connections
-of nginx on Raspberry Pi OS and five times the requests (the picture above; `docs/status.md`).
+in, four cores, the site over TLS 1.3), where it makes nearly four times the new TLS
+connections of nginx on Raspberry Pi OS and nearly five times the requests (the picture
+above; `docs/status.md`).
 
 ## Build
 
@@ -177,5 +178,6 @@ On a Raspberry Pi 4: `make PLAT=rpi4 ...`, then copy `start4.elf`,
 `fixup4.dat` and `bcm2711-rpi-4-b.dtb` from
 [raspberrypi/firmware](https://github.com/raspberrypi/firmware) `boot/` and
 `build/kernel8.img` to a FAT32 SD card, with a `config.txt` of `arm_64bit=1`,
-`kernel=kernel8.img`, `enable_uart=1`, `arm_boost=1`, `force_turbo=1` (without the last
-two the firmware lowers the clock a minute after the start, to about a third).
+`kernel=kernel8.img`, `enable_uart=1`, `force_turbo=1` (without the last the firmware
+lowers the clock a minute after the start, to about a third; `arm_boost=1` as well is
+1.8 GHz in place of 1.5: a tenth more, and 8 degrees warmer under load).

@@ -17,14 +17,18 @@
   `-mon` variant in mkimage.py to Go (`release.sh` stops at them), a tick for it when a Pi's
   card is written, and Your sites shows what mon.py prints. Not for hz yet (no nap there,
   so no load; the rest would work).
-- The Pi 4 next to nginx (2026-12-19): done, 6,400 new TLS 1.3 connections a second against
+- The Pi 4 next to nginx (2026-12-19): done, 5,700 new TLS 1.3 connections a second against
   1,550 (docs/status.md). Left:
-  - k15-studio writes `arm_boost=1` and `force_turbo=1` into a Pi card's config.txt (without
-    them the clock falls to about a third a minute after the start), and ships the four
-    rpi4 systems made anew (`make systems`).
-  - The heat at full clock: 69 C after a minute of handshakes on all four cores, in the open,
-    no heat sink, and still rising. A longer run, to see whether the firmware throttles
-    (80 C); `mon.py` shows it.
+  - k15-studio writes `force_turbo=1` into a Pi card's config.txt (1.5 GHz, the clock k15 is
+    measured at; without it the clock falls to about a third a minute after the start;
+    `arm_boost=1` too, 1.8 GHz, as an option), and ships the four rpi4 systems made anew
+    (`make systems`).
+  - The heat: 61 C after a minute of handshakes on all four cores, 65 C after three, in the
+    open, no heat sink, still rising slowly (1.8 GHz: 69 C after one). A longer run, to see
+    whether the firmware throttles (80 C); `mon.py` shows it.
+  - The clock by the load, as Linux has it (the mailbox's set clock rate, 0x00038002, clock
+    3; no `force_turbo`): 600 MHz and 39 C with nobody asking, all of it under load. Costs
+    bytes (a message, and when to send it): the user's to say.
   - Where a handshake's time goes now (`make bench`), if more is wanted.
 - EEE, left: one run of k15 with the PC's own EEE on again (it was off for the runs after
   the fix), and the four rpi4 systems made anew with the fix (`make systems`).

@@ -8,10 +8,10 @@ import matplotlib.pyplot as plt
 from matplotlib.path import Path
 from matplotlib.patches import PathPatch
 
-PANELS = [("New TLS 1.3 connections a second", [("k15", 6400), ("nginx", 1550)]),
-          ("Requests a second on kept connections", [("k15", 243700), ("nginx", 44500)])]
+PANELS = [("New TLS 1.3 connections a second", [("k15", 5700), ("nginx", 1550)]),
+          ("Requests a second on kept connections", [("k15", 208900), ("nginx", 44500)])]
 TITLE = "k15 next to nginx, on the same Raspberry Pi 4"
-SUB = "The same page, certificate and cable; four cores at 1.8 GHz; 64 connections at a time. Longer is better."
+SUB = "The same page, certificate and cable; four cores, k15 at 1.5 GHz, Linux at 1.8 GHz; 64 connections at a time. Longer is better."
 NOTE = ("k15: a 14 KB image of hand-written AArch64 assembly and the firmware's files, 2 MiB of memory a core.   "
         "nginx 1.26.3 with OpenSSL 3.5.10 on Raspberry Pi OS Lite, 3.9 GB on the card.\n"
         "Measured with bench.c from a PC on the same network, 15 s a row, 2026-12-19.")

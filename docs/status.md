@@ -211,20 +211,22 @@ The whole account, with its numbers and dates.
 - **Next to Raspberry Pi OS and nginx, on the same Pi 4, card slot and cable** (2026-12-18/19;
   Raspberry Pi OS Lite trixie, Linux 6.18, nginx 1.26.3 with OpenSSL 3.5.10 and k15's
   `bench/nginx.conf`, four workers, the same page and certificate; `bench.c` on the PC, 15 s a
-  row; k15 as `PLAT=rpi4 MON=1`, EEE off in both; k15's column again on 2026-12-19 with a
-  generator of each processor's own and the clock at 1.8 GHz, see below):
-  | | k15 | nginx |
-  |---|---|---|
-  | new TLS 1.3 connections a second, 64 and 512 at a time | 6,360 to 6,520 | 1,520 to 1,550 |
-  | the same, one at a time | 890 (1.08 ms) | 366 (2.4 ms) |
-  | requests a second on kept connections, 64 at a time | 243,700 (0.24 ms) | 44,500 (1.08 ms) |
-  | the same, 512 at a time | 232,400 | 41,500 |
-  | the same, one connection | 10,570 | 7,200 |
-  | warmest under these rows | 64.2 C (69.1 C after a minute of handshakes) | 57.4 C |
-  | with nobody asking | 45 to 48 C (39.4 C without `force_turbo`) | 41 to 42 C (at 600 MHz) |
-  | memory in use | the 2 MiB a processor, fixed | 887 MB of 2.8 GB under load (190 MB a worker) |
-  | on the card | 14 KB and the firmware's files | 3.9 GB |
-  | from the kernel's start to serving | not timed; it answered 9 s after power | 20 s (`systemd-analyze`, second start) |
+  row; k15 as `PLAT=rpi4 MON=1`, EEE off in both; k15's columns on 2026-12-19, with a generator
+  of each processor's own. k15's clock is 1.5 GHz, `force_turbo=1` in config.txt: what it is
+  measured and developed at; `arm_boost=1` as well makes it Linux's 1.8 GHz, for who wants it):
+  | | k15 | k15 at 1.8 GHz | nginx (Linux, 1.8 GHz) |
+  |---|---|---|---|
+  | new TLS 1.3 connections a second, 64 and 512 at a time | 5,700 to 5,810 | 6,360 to 6,520 | 1,520 to 1,550 |
+  | the same, one at a time | 828 (1.15 ms) | 890 (1.08 ms) | 366 (2.4 ms) |
+  | requests a second on kept connections, 64 at a time | 208,900 (0.25 ms) | 243,700 (0.24 ms) | 44,500 (1.08 ms) |
+  | the same, 512 at a time | 199,700 | 232,400 | 41,500 |
+  | the same, one connection | 8,670 | 10,570 | 7,200 |
+  | warmest under these rows | 56.4 C | 64.2 C | 57.4 C |
+  | after a minute of handshakes on all four cores | 60.8 C (64.7 C after three) | 69.1 C | |
+  | with nobody asking | 46 to 47 C | 45 to 48 C | 41 to 42 C (at 600 MHz) |
+  | memory in use | the 2 MiB a processor, fixed | | 887 MB of 2.8 GB under load (190 MB a worker) |
+  | on the card | 14 KB and the firmware's files | | 3.9 GB |
+  | from the kernel's start to serving | not timed; it answered 9 s after power | | 20 s (`systemd-analyze`, second start) |
   As Raspberry Pi OS comes (EEE on) it lost the frames k15 lost before the fix: 1,970 requests
   a second on one kept connection, the slowest thousandth 205 ms, and 1 s for some new
   connections.
@@ -234,8 +236,8 @@ The whole account, with its numbers and dates.
   at most. Now each processor has a generator of its own (`rand`, `seed`, curves.s; `DRBG`:
   72 bytes, the Pi only): 2,450 a second. And the firmware lowers the clock a minute after
   the start, to about a third (3,250 to 4,100 in that first minute), unless config.txt
-  says `force_turbo=1`; with it and `arm_boost=1`, Linux's 1.8 GHz, the column above. No
-  errors or timeouts in any row, `smoke.py` passes. `tools/graph.py` draws docs/pi4.png.
+  says `force_turbo=1` (with nobody asking that is 39.4 C). No errors or timeouts in any
+  row, never throttled, `smoke.py` passes. `tools/graph.py` draws docs/pi4.png.
 - **Size:** Pi image 11,376 bytes of code + 1,152 of data (+ the site; the data has the
   descriptor and the chain) with an address of its own; 11,876 + 1,204 as it asks for one;
   12,420 + 1,212 with IPv6 too (virt, which has TSO: 11,392 + 1,032, 11,892 + 1,084,
