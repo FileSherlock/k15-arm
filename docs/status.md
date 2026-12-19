@@ -211,32 +211,40 @@ The whole account, with its numbers and dates.
 - **Next to Raspberry Pi OS and nginx, on the same Pi 4, card slot and cable** (2026-12-18/19;
   Raspberry Pi OS Lite trixie, Linux 6.18, nginx 1.26.3 with OpenSSL 3.5.10 and k15's
   `bench/nginx.conf`, four workers, the same page and certificate; `bench.c` on the PC, 15 s a
-  row; k15 as `PLAT=rpi4 MON=1`, EEE off in both):
+  row; k15 as `PLAT=rpi4 MON=1`, EEE off in both; k15's column again on 2026-12-19 with a
+  generator of each processor's own and the clock at 1.8 GHz, see below):
   | | k15 | nginx |
   |---|---|---|
-  | new TLS 1.3 connections a second, 64 and 512 at a time | 725 | 1,520 to 1,550 |
-  | the same, one at a time | 450 to 650 (1.1 to 1.8 ms) | 366 (2.4 ms) |
-  | requests a second on kept connections, 64 at a time | 89,800 (0.60 ms) | 44,500 (1.08 ms) |
-  | the same, 512 at a time | 77,900 | 41,500 |
-  | the same, one connection | 6,600 to 8,800 | 7,200 |
-  | warmest under these rows | 45.7 C | 57.4 C |
-  | with nobody asking, after seven minutes | 39.4 C | 41 to 42 C (at 600 MHz) |
+  | new TLS 1.3 connections a second, 64 and 512 at a time | 6,360 to 6,520 | 1,520 to 1,550 |
+  | the same, one at a time | 890 (1.08 ms) | 366 (2.4 ms) |
+  | requests a second on kept connections, 64 at a time | 243,700 (0.24 ms) | 44,500 (1.08 ms) |
+  | the same, 512 at a time | 232,400 | 41,500 |
+  | the same, one connection | 10,570 | 7,200 |
+  | warmest under these rows | 64.2 C (69.1 C after a minute of handshakes) | 57.4 C |
+  | with nobody asking | 45 to 48 C (39.4 C without `force_turbo`) | 41 to 42 C (at 600 MHz) |
   | memory in use | the 2 MiB a processor, fixed | 887 MB of 2.8 GB under load (190 MB a worker) |
   | on the card | 14 KB and the firmware's files | 3.9 GB |
   | from the kernel's start to serving | not timed; it answered 9 s after power | 20 s (`systemd-analyze`, second start) |
   As Raspberry Pi OS comes (EEE on) it lost the frames k15 lost before the fix: 1,970 requests
   a second on one kept connection, the slowest thousandth 205 ms, and 1 s for some new
-  connections. Linux runs the processors at 1.8 GHz (`arm_boost=1`); k15 at what the firmware
-  leaves without it, which was not looked at.
-- **Size:** Pi image 11,304 bytes of code + 1,152 of data (+ the site; the data has the
-  descriptor and the chain) with an address of its own; 11,804 + 1,204 as it asks for one;
-  12,292 + 1,212 with IPv6 too (virt, which has TSO: 11,392 + 1,032, 11,892 + 1,084,
+  connections.
+  What k15 had before (725 handshakes a second, 89,800 requests) was two things, neither
+  the processors' work. A handshake took 768 bits straight from the RNG200, which makes
+  87 kB a second (`dd` of /dev/hwrng on this Pi) for all four processors: 900 handshakes
+  at most. Now each processor has a generator of its own (`rand`, `seed`, curves.s; `DRBG`:
+  64 bytes, the Pi only): 2,450 a second. And the firmware lowers the clock a minute after
+  the start, to about a third (3,250 to 4,100 in that first minute), unless config.txt
+  says `force_turbo=1`; with it and `arm_boost=1`, Linux's 1.8 GHz, the column above. No
+  errors or timeouts in any row, `smoke.py` passes. `tools/graph.py` draws docs/pi4.png.
+- **Size:** Pi image 11,368 bytes of code + 1,152 of data (+ the site; the data has the
+  descriptor and the chain) with an address of its own; 11,868 + 1,204 as it asks for one;
+  12,412 + 1,212 with IPv6 too (virt, which has TSO: 11,392 + 1,032, 11,892 + 1,084,
   12,480 + 1,088; with `CRYPTO=1`: 10,984 + 1,016, 11,484 + 1,068, 12,072 + 1,072; hz,
   which has TSO, `CRYPTO` and the EFI entry: 11,620 + 1,020, 12,120 + 1,064, 12,708 + 1,076;
   with `CRYPTO=0`: 12,028 + 1,036, 12,528 + 1,080, 13,116 + 1,092). The descriptor's reads
   cost 72 to 84 bytes of code over what was assembled with the site, and 6 instructions a
   request. `tcp` 2,472, `handshake` + `hrrmsg` 916. **Speed** (`make bench`: instructions, in QEMU;
-  in brackets with `CRYPTO=1`): a handshake 668,666 [492,834] (+ 133,066 for its nonce,
+  in brackets with `CRYPTO=1`): a handshake 670,304 [492,834] (+ 133,895 [133,066] for its nonce,
   `stock`, while idle), 20.5 [4.21] a byte to seal 16 KiB; a frame of 60 bytes from the
   card into a ring 50, out of it 14; `sendrun` with 64,800 bytes for the card to cut
   1,352,972 (20.9 a byte) [282,377 (4.36)], `sendseg` with 1,440 31,098 (21.6) [7,307
