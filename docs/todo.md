@@ -25,7 +25,7 @@
     (`make systems`).
   - The heat: 61 C after a minute of handshakes on all four cores, 65 C after three, in the
     open, no heat sink, still rising slowly (1.8 GHz: 69 C after one). A longer run, to see
-    whether the firmware throttles (80 C); `mon.py` shows it.
+    whether the firmware throttles (80 C); `mon.py` shows it. Heat could be improved for bytes.
   - The clock by the load, as Linux has it (the mailbox's set clock rate, 0x00038002, clock
     3; no `force_turbo`): 600 MHz and 39 C with nobody asking, all of it under load. Costs
     bytes (a message, and when to send it): the user's to say.
