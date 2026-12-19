@@ -181,3 +181,7 @@ On a Raspberry Pi 4: `make PLAT=rpi4 ...`, then copy `start4.elf`,
 `kernel=kernel8.img`, `enable_uart=1`, `force_turbo=1` (without the last the firmware
 lowers the clock a minute after the start, to about a third; `arm_boost=1` as well is
 1.8 GHz in place of 1.5: a tenth more, and 8 degrees warmer under load).
+
+## License
+k15-arm is free software under the GNU Affero General Public License, version 3
+([LICENSE](LICENSE)). Copyright (C) 2026 FileSherlock. It comes with no warranty.
