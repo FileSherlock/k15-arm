@@ -146,17 +146,32 @@ sign:   mov x16, x30
         bl vm                            // SIGN (behind FIN): Y = s, mod n
         b ecout
 
-// rand: x2 times 64 random bits to x0 (which moves on), from the processor's generator
-// (RNDR; on a Pi the RNG200, as Linux's iproc-rng200.c asks it): every secret there is but
-// the key in the image. Clobbers x4-x6; x2 = 0 after. Each is compared with the one before
-// it. A generator that says the same twice is stuck, and then this is the machine's end:
-// every nonce would be the same, which gives the key away. (That it says it succeeded
-// proves nothing. The first is compared with zero, which is what a generator stuck there
-// would say.)
+// hrand: x2 times 64 random bits to x0 (which moves on), from the machine's generator (RNDR;
+// on a Pi the RNG200, as Linux's iproc-rng200.c asks it). Clobbers x4-x6; x2 = 0 after.
+// Each is compared with the one before it. A generator that says the same twice is stuck,
+// and then this is the machine's end: every nonce would be the same, which gives the key
+// away. (That it says it succeeded proves nothing. The first is compared with zero, which
+// is what a generator stuck there would say.)
+// rand: the same from where every secret there is but the key in the image comes from.
+// Without DRBG that is `hrand` itself. With it (a Pi, whose RNG200 makes some hundred
+// thousand bits a second: at 768 a handshake, and one generator for four processors, it was
+// what set the rate; make DRBG=0 to measure against, DRBG=1 on virt for the tests) it is
+// this processor's own generator: 128 bits (RS) that `seed` takes from the machine's, when
+// the processor starts and with every NPOOL nonces after (`stock`), so a machine whose
+// generator gets stuck still ends. A draw is the low half of AES(RS) under `prf`'s key, which
+// is the machine's bits too and nobody's to see; then RS = RS ^ AES(RS), which has no way
+// back: who reads RS later learns nothing of the draws before. Clobbers x4-x6, x9, v0-v7.
+.if DRBG
+// seed: RS = 128 bits of the machine's generator. Clobbers x0, x4-x6; x2 = 0 after.
+seed:   add x0, x28, #RS
+        mov x2, #2
+.else
 rand:
+.endif
+hrand:
 .if VIRT && !HZ
         mrs x4, s3_3_c2_c4_0             // RNDR (eq: it has none just now)
-        b.eq rand
+        b.eq hrand
 .else
         add x5, x26, #RNGL               // One generator for all the processors: it is ours
 1:      ldaxr w6, [x5]                   // for a draw (RNGL: taken and given back as TXLOCK
@@ -183,8 +198,21 @@ rand:
         str x4, [x28, #RLAST]
         str x4, [x0], #8
         subs x2, x2, #1
-        b.ne rand
+        b.ne hrand
         ret
+.if DRBG
+rand:   mov x6, x30
+1:      ldr q7, [x28, #RS]
+        mov v0.16b, v7.16b
+        add x9, x28, #HKS
+        bl aesr                          // (keeps x6 and v7)
+        eor v7.16b, v7.16b, v0.16b
+        str q7, [x28, #RS]
+        str d0, [x0], #8
+        subs x2, x2, #1
+        b.ne 1b
+        ret x6
+.endif
 
 // stock: one step towards the next NPOOL nonces k with their x(k G) and R^2 / k: either one
 // more k and its k G, or, when all are there, the divisions: two for all of them.
@@ -254,6 +282,9 @@ stock:  mov x16, x30
         tst x23, #(NPOOL - 1) * 128
         b.ne 3b
         tbz x20, #5, 1b                  // (p done: n next)
+.if DRBG
+        bl seed                          // (and this processor's generator begins anew)
+.endif
         mov w4, #NPOOL
         stp w4, wzr, [x28, #POOLN]       // (and POOLFILL = 0)
         b ecout

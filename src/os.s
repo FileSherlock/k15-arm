@@ -33,15 +33,18 @@
 .include "plat.inc"
 
 // TESTOPTS: 1 if this is a system for tests: TEST=1, or any of the options a test says
-// (make CAP=, TSHARE=, IDLE=, RACE=, BIGSH=, KEYLIFE=, WIN=, DHMAX=, LIFE=, NAPQ=: said here, before
+// (make CAP=, TSHARE=, IDLE=, RACE=, BIGSH=, KEYLIFE=, WIN=, DHMAX=, LIFE=, NAPQ=, DRBG=: said here, before
 // the options below get their defaults). SYSID says so (VFLAGS bit 6), and no system
 // k15-studio ships may (make systems; k15's tools/mkimage.py shipped).
 .set TESTOPTS, TEST
-.irp o, CAP, TSHARE, IDLE, RACE, BIGSH, KEYLIFE, WIN, DHMAX, LIFE, NAPQ
+.irp o, CAP, TSHARE, IDLE, RACE, BIGSH, KEYLIFE, WIN, DHMAX, LIFE, NAPQ, DRBG
   .ifdef \o
     .set TESTOPTS, 1
   .endif
 .endr
+.ifndef DRBG                    // (a generator of each processor's own, where the machine's is slow:
+  .equ DRBG, !VIRT              // the Pi: `rand`, curves.s)
+.endif
 
 // The system and the image. What is assembled here is the system (make system:
 // $(B)/system.bin): the same bytes for every site, certificate and address, one for each
@@ -140,7 +143,7 @@
 .equ PT,       0x20             // 16B:   port 80 table (qword addr, qword buckets)
 .equ TPOS,     0x30             // qword: transcript hash cursor (`thash`)
 .equ CLAIMQ,   0x38             // qword: first 8 bytes of slot `find` chose
-.equ RLAST,    0x40             // qword: last `rand` output (stuck-RNG check)
+.equ RLAST,    0x40             // qword: last `hrand` output (stuck-RNG check)
 .equ OOBASE,   0x48             // qword: early-segment places (`oohold`)
 .equ TMF,      0x50             // qword: recent SYNs frames (`tnote`)
 .equ TMT,      0x58             // qword: recent SYNs times (`tnote`)
@@ -186,6 +189,7 @@
 .equ CVB,      0x04b0           // 144B: CertificateVerify signing buffer
 .equ HKO,      0x0540           // 16B:  `prf` output
 .equ GX,       0x0550           // 16B:  GHASH: the block being multiplied (`gh1`)
+.equ RS,       0x0560           // 16B:  make DRBG=1 (the Pi): this processor's generator (`rand`, `seed`)
 .equ RK,       0x0650           // 176B: 11 AES-128 round keys (they end where bit 8 turns 1: `aesr`)
 .equ GT,       0x0700           // 256B: GHASH: H x^8k for k = 0..15 (bit 8 of the address is 1 in it: `gh1`)
 .equ REGS,     0x0800           // 512B: curve VM 16 x 32B registers (V_...: tools/ecgen.py)

@@ -147,7 +147,10 @@ tables: sub x1, x21, x20                 // x2 = 4 n: the space's top bit >> 15 
 secrets:
         add x0, x28, #HKS
         mov x2, #22
-        bl rand                          // HKS = 22 x 64 random bits: `prf`'s eleven round keys
+        bl hrand                         // HKS = 22 x 64 random bits: `prf`'s eleven round keys
+.if DRBG
+        bl seed                          // (and with that key the first processor's generator: `rand`)
+.endif
         add x19, x28, #SLOTS + 128 + S_Z
         add x0, x19, #S_EH - S_Z
         bl sha256                        // S_EH = SHA-256("") (x2 = 0: `rand` leaves it so)

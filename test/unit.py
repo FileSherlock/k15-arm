@@ -212,6 +212,7 @@ def test_setup():
     r2 = Run()                                                   # (cpu max: `rand` may ask for RNDR)
     part(r2, "secrets", dump=(bss("SLOTS"), 256), want=slots, name="secrets: SLOTS")
     hks = r2.call("tnop", dump=(bss("HKS"), 176))
+    rs = r2.call("tnop", dump=(bss("RS"), 16)) if sym("DRBG") else None
     bad += r2.run(cpu="max")
     def fail(what):
         nonlocal bad
@@ -240,6 +241,9 @@ def test_setup():
     q = struct.unpack("<22Q", r2.res[hks][2])
     if not any(q): print("     (setup: `rand` is a stub, the key of `prf` is not made yet)")
     elif len(set(q)) < 22 or 0 in q: fail("HKS is not 22 different random qwords")
+    if rs is not None:                                           # (the first processor's generator: `seed`)
+        w = struct.unpack("<2Q", r2.res[rs][2])
+        if len(set(w + q)) < 24 or 0 in w: fail("RS is not two more random qwords")
     return bad
 
 def test_aes():
@@ -298,6 +302,16 @@ def test_aes():
         r.call("copy", bss("HKS"), r.data(rk), 176)
         r.call("copy", blk, r.data(b), 16)
         r.call("taes", blk, bss("HKS"), dump=(blk, 16), want=cipher(rk, b), name="aesr %d" % i)
+    if sym("DRBG"):                      # `rand`, a processor's own generator: a draw is the low half of AES(RS)
+        st = os.urandom(16)              # under the keys at HKS, and then RS = RS ^ AES(RS)
+        r.call("copy", bss("RS"), r.data(st), 16)
+        for n in (1, 2, 5):
+            want = b""
+            for _ in range(n):
+                e = cipher(rk, st)
+                want, st = want + e[:8], bytes(p ^ q for p, q in zip(st, e))
+            r.call("rand", junk, 0, n, dump=(junk, 8 * n), want=want, name="rand %d" % n)
+            r.call("tnop", dump=(bss("RS"), 16), want=st, name="RS after rand %d" % n)
 
     def record(kiv, num, pt, typ):       # RFC 8446, 5.2 and 5.3
         k, iv = kiv[:16], kiv[32:44]
@@ -545,12 +559,18 @@ def test_curves():
     # --- rand, stock, sign: with a generator (RNDR: -cpu max) ---
     r = Run()
     buf = r.space(128)
-    rn = [r.call("rand", buf + 8, 0, n, dump=(buf, 8 * n + 16)) for n in (1, 2, 5, 13)]
+    DRBG = sym("DRBG")                   # (the machine's generator is `hrand` then, and `rand` a processor's own:
+    rn = [r.call("hrand" if DRBG else "rand", buf + 8, 0, n, dump=(buf, 8 * n + 16)) for n in (1, 2, 5, 13)]  # test_aes)
     rl = [r.call("tnop", dump=(bss("RLAST"), 8))]
+    if DRBG:                             # `seed`: RS = two draws of the machine's; and again with the divisions
+        r.call("copy", bss("HKS"), r.data(os.urandom(176)), 176)
+        sd = [r.call("seed", dump=(bss("RS"), 16)), r.call("tnop", dump=(bss("RLAST"), 8))]
     for i in range(65):                  # the polling loop's steps: 64 nonces, then the divisions
         r.call("tnop", dump=(bss("POOLN"), 8), want=struct.pack("<2I", 0, 128 * i), name="POOLN, POOLFILL")
+        if DRBG and i == 64: sd += [r.call("tnop", dump=(bss("RS"), 16)), r.call("tnop", dump=(bss("RLAST"), 8))]
         r.call("tkeepc" if i % 8 == 0 else "stock", *([0] * 7 + [sym("stock")] if i % 8 == 0 else []),
                s={19: 19, 20: 20, 21: 21, 22: 22, 23: 23})
+    if DRBG: sd += [r.call("tnop", dump=(bss("RS"), 16)), r.call("tnop", dump=(bss("RLAST"), 8))]
     r.call("tnop", dump=(bss("POOLN"), 8), want=struct.pack("<2I", 64, 0), name="POOLN, POOLFILL")
     pool = r.call("tnop", dump=(bss("POOL"), 64 * 128))
     sg = []
@@ -573,6 +593,15 @@ def test_curves():
     if num(r.res[rl[0]][2]) != last:
         bad += 1
         print("FAIL RLAST")
+    if DRBG:
+        a, al, b, bl, c, cl = (r.res[i][2] for i in sd)          # after `seed`, before the divisions, after them
+        new = lambda rs, rl: rs[8:] == rl and rs[:8] != rs[8:] and 0 not in struct.unpack("<2Q", rs)
+        if r.res[sd[0]][0] != bss("RS") + 16 or not new(a, al) or al == le(last, 8):
+            bad += 1
+            print("FAIL seed", a.hex(), al.hex())
+        if bl != al or b == a or not new(c, cl) or cl == al or c[:8] in (a[:8], a[8:]):
+            bad += 1                     # (64 nonces took nothing of the machine's, and moved RS on;
+            print("FAIL stock: RS", a.hex(), b.hex(), c.hex())    # the divisions end with RS made anew)
     pub, rs, first, made = key.public_key(), set(), set(), set()
     stock = r.res[pool][2]
     for j in range(64):                  # the stock, as the first 64 signatures find it: X, 1 / Z, R^2 / k

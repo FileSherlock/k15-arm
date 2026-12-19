@@ -23,7 +23,7 @@
 // everybody. Every question has a number of its own (DHX, from `rand`): an answer has to
 // carry it, so whoever has seen a question's number, or means to guess one, has until the
 // next question. By the clock as it was last read (TNOW): a frame or an idle turn ago.
-// Clobbers x0-x7, x16, x17, v0, v1 and the flags (not yet: x1, x2, x4, x7 and no more).
+// Clobbers x0-x7, x9, x16, x17, v0-v7 and the flags (not yet: x1, x2, x4, x7 and no more).
 dhask:  ldp x7, x2, [x26, #MYIP]         // w7 = our address, w2 = DHB; above them DHA, DHT
         ldr w4, [x28, #TNOW]
         sub x1, x4, x2, lsr #32          // how late it is

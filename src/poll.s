@@ -152,6 +152,9 @@ apgo:   add x1, x26, #NCPU
 .ifndef CRYPTO
         bl sboxinit
 .endif
+.if DRBG
+        bl seed                          // (its own generator: the BSS has a copy of the first's)
+.endif
         ldr w0, [x28, #RSTEP]
         umull x0, w0, w19
         ldp x1, x2, [x28, #TQB]          // (and MYRING)

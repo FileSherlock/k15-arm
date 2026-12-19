@@ -27,9 +27,11 @@ ASFLAGS := -march=armv8-a --fatal-warnings --defsym TEST=$(TEST) \
 # a processor has 2^n frames for it to cut (3); KEYLIFE, WIN, DHMAX: see os.s. (Said to make, not found in the
 # environment; $(B)/opts changes when they do, or when PLAT or TEST does: a directory's image is made anew.)
 # LIFE=1 (tests): `setup` notes when we booted. NAPQ=0 (to measure against): no processor ever rests (poll.s).
+# DRBG=0 (the Pi, to measure against): every random bit is the machine's generator's; DRBG=1 (virt, for the tests):
+# a generator of each processor's own, as the Pi has it (curves.s: `rand`).
 # Any of them, or TEST=1, marks the system as one for tests (os.s:
 # VFLAGS), which no system k15-studio ships is; a value said empty is none (`make systems` says them all so).
-OPTVARS := CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX LIFE NAPQ
+OPTVARS := CAP TSHARE IDLE DEBUG RACE NOTSO BIGSH KEYLIFE WIN DHMAX LIFE NAPQ DRBG
 OPTS := $(strip $(foreach v,$(OPTVARS),$(if $(and $(filter command line,$(origin $(v))),$($(v))),--defsym $(v)=$($(v)))))
 # CRYPTO=1: AES, GHASH and SHA-256 by the instructions of ARMv8's Cryptography Extension (aese, the 64-bit pmull,
 # sha256h: src/aesgcm.s, sha.s), and nothing of the S-box and the tables they replace. PLAT=hz has it unless
@@ -199,7 +201,7 @@ NOTSOG := virtio seg send tcp tcpnet ip6
 CRYPTOG := sha setup aes tls send request conn timer tcp tcpnet ip6 ring pair
 test:
 ifneq ($(filter-out genet mon,$(or $(ARGS),all)),)
-	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
+	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) DRBG=1
 	python3 -B $(K15)/tools/verifytest.py build-test/system.bin build-test/kernel8.img
 	python3 test/unit.py build-test $(ARGS)
 	@$(MAKE) --no-print-directory B=build-testx PLAT=virt TEST=1 SITE=test/www IP= IP6=fd00:15::15
@@ -224,7 +226,7 @@ endif
 # Instructions the hot routines take (test/bench.py: QEMU counts them), in the image `make test` makes,
 # and in the one it makes with CRYPTO=1.
 bench:
-	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP)
+	@$(MAKE) --no-print-directory B=build-test PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) DRBG=1
 	python3 -B test/bench.py build-test
 	@$(MAKE) --no-print-directory B=build-testc PLAT=virt TEST=1 SITE=test/www IP=$(TESTIP) CRYPTO=1
 	python3 -B test/bench.py build-testc
